@@ -126,7 +126,22 @@ function fmtMinutes(mins) {
 
 function fmtTime(ts) {
   if (!ts) return '--:--';
-  return new Date(ts).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+  return new Date(Number(ts)).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+}
+
+function getLocalDayStr(offsetDays = 0) {
+  const d = new Date(Date.now() - offsetDays * 86400000);
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
+}
+
+function dashboardUrl(childId, extra = '') {
+  const cid = encodeURIComponent(childId || '');
+  const today = encodeURIComponent(getLocalDayStr(0));
+  const yesterday = encodeURIComponent(getLocalDayStr(1));
+  return `/api/dashboard?childId=${cid}&today=${today}&yesterday=${yesterday}${extra}`;
 }
 
 function showToast(message, type = 'info') {
@@ -454,14 +469,20 @@ if (googleLoginBtn) {
 // --- INITIALIZE DASHBOARD ---
 async function initDashboard() {
   try {
-    const queryId = encodeURIComponent(state.currentChildId || '');
-    const data = await api(`/api/dashboard?childId=${queryId}`);
+    const data = await api(dashboardUrl(state.currentChildId));
     $('loginSection').style.display = 'none';
     $('dashboardSection').style.display = 'block';
     renderDashboard(data);
     initSseStream();
     loadDevices();
     setLanguage(state.lang);
+    if (data && data.child && data.child.id && (!state._lastAutoSyncReqAt || Date.now() - state._lastAutoSyncReqAt > 30000)) {
+      state._lastAutoSyncReqAt = Date.now();
+      api('/api/sync/request', {
+        method: 'POST',
+        body: JSON.stringify({ childId: data.child.id })
+      }).catch(() => {});
+    }
   } catch (err) {
     $('loginSection').style.display = 'flex';
     $('dashboardSection').style.display = 'none';
@@ -487,7 +508,7 @@ function initSseStream() {
       const payload = JSON.parse(e.data);
       if (payload.childId === state.currentChildId) {
         showToast(`📲 Live Sync: Telemetry received from ${state.currentChildName}`, 'info');
-        api(`/api/dashboard?childId=${state.currentChildId}`).then(renderDashboard).catch(() => {});
+        api(dashboardUrl(state.currentChildId)).then(renderDashboard).catch(() => {});
       }
     } catch {}
   };
@@ -500,7 +521,7 @@ function initSseStream() {
       const payload = JSON.parse(e.data);
       showToast(`🎉 New Child Device Paired: ${payload.childName}!`, 'success');
       loadDevices();
-      api(`/api/dashboard?childId=${state.currentChildId}`).then(renderDashboard).catch(() => {});
+      api(dashboardUrl(state.currentChildId)).then(renderDashboard).catch(() => {});
     } catch {}
   });
 
@@ -512,8 +533,7 @@ function initSseStream() {
   if (!window._dashboardPollInterval) {
     window._dashboardPollInterval = setInterval(() => {
       if (state.sessionToken && $('dashboardSection').style.display !== 'none') {
-        const cId = encodeURIComponent(state.currentChildId || '');
-        api(`/api/dashboard?childId=${cId}&_t=${Date.now()}`)
+        api(dashboardUrl(state.currentChildId, `&_t=${Date.now()}`))
           .then(data => { if (data && data.parent) renderDashboard(data); })
           .catch(() => {});
       }
@@ -717,9 +737,13 @@ function renderDashboard(data) {
   renderCategoryBreakdown(charts.categoryBreakdown);
   renderHourlyChart(charts.hourlyActivity);
 
-  // 3. Tables & Timelines
+  // 3. Tables & Timelines (do not overwrite non-'today' timeline filters during 4s polling!)
   renderMostUsedApps(mostUsedApps, limits);
-  renderTimeline(timeline);
+  if (state.timelineFilter === 'today') {
+    renderTimeline(timeline);
+  } else {
+    loadFilteredTimeline(state.timelineFilter);
+  }
   renderLimitsTab(limits, summary.limitMinutes);
   renderReportsTab(child, summary, mostUsedApps);
 
@@ -756,7 +780,7 @@ function renderChildSwitcher(children, activeId) {
           if (state.currentChildId !== c.id) {
             state.currentChildId = c.id;
             state.currentChildName = c.name;
-            api(`/api/dashboard?childId=${c.id}`).then(renderDashboard);
+            api(dashboardUrl(c.id)).then(renderDashboard);
           }
         };
         pillsList.appendChild(btn);
@@ -780,7 +804,7 @@ function renderChildSwitcher(children, activeId) {
       dropdown.innerHTML = children.map(c => `<option value="${c.id}" ${c.id === activeId ? 'selected' : ''}>Switch: ${c.name}</option>`).join('');
       dropdown.onchange = (e) => {
         state.currentChildId = e.target.value;
-        api(`/api/dashboard?childId=${state.currentChildId}`).then(renderDashboard);
+        api(dashboardUrl(state.currentChildId)).then(renderDashboard);
       };
     } else {
       dropdown.style.display = 'none';
@@ -917,22 +941,37 @@ function renderTimeline(events) {
     return;
   }
 
-  events.slice(0, 30).forEach(ev => {
+  const sorted = [...events].sort((a, b) => Number(b.time || 0) - Number(a.time || 0));
+  sorted.slice(0, 50).forEach(ev => {
     const item = document.createElement('div');
     item.className = 'timeline-item';
-    const isScreen = ev.package === 'screen.unlock';
+    const isScreen = ev.package === 'screen.unlock' || ev.package === 'system.device' || ev.event === 'screen_unlocked';
+    const durMs = Number(ev.durationMs) || 0;
+    const desc = isScreen
+      ? 'Verified interactive user session started'
+      : (durMs >= 1000
+          ? `Used for ${fmtDuration(durMs)} • ${ev.category || 'General'}`
+          : `${ev.event === 'opened' ? 'App opened' : 'Brief switch'} • ${ev.category || 'General'}`);
     item.innerHTML = `
       <div class="timeline-dot ${isScreen ? 'screen' : ''}"></div>
       <div class="timeline-card">
         <div class="timeline-time">${fmtTime(ev.time)}</div>
-        <div class="timeline-title">${isScreen ? '🔓 Device Screen Unlocked' : `${ev.name} was active`}</div>
-        <div class="timeline-desc">
-          ${isScreen ? 'Verified interactive user session started' : `Used for approx ${fmtDuration(ev.durationMs || 60000)} • ${ev.category || 'General'}`}
-        </div>
+        <div class="timeline-title">${isScreen ? '🔓 Device Screen Unlocked' : `${ev.name} (${ev.event === 'opened' ? 'opened' : 'closed'})`}</div>
+        <div class="timeline-desc">${desc}</div>
       </div>
     `;
     feed.appendChild(item);
   });
+}
+
+async function loadFilteredTimeline(filter) {
+  if (!state.currentChildId) return;
+  try {
+    const res = await api(
+      `/api/timeline?childId=${encodeURIComponent(state.currentChildId)}&filter=${encodeURIComponent(filter)}&today=${encodeURIComponent(getLocalDayStr(0))}&yesterday=${encodeURIComponent(getLocalDayStr(1))}`
+    );
+    renderTimeline(res.events || []);
+  } catch {}
 }
 
 // Timeline Filters
@@ -943,7 +982,9 @@ document.querySelectorAll('.filter-chip').forEach(chip => {
     state.timelineFilter = chip.dataset.filter;
     if (!state.currentChildId) return;
     try {
-      const res = await api(`/api/timeline?childId=${encodeURIComponent(state.currentChildId)}&filter=${encodeURIComponent(state.timelineFilter)}`);
+      const res = await api(
+        `/api/timeline?childId=${encodeURIComponent(state.currentChildId)}&filter=${encodeURIComponent(state.timelineFilter)}&today=${encodeURIComponent(getLocalDayStr(0))}&yesterday=${encodeURIComponent(getLocalDayStr(1))}`
+      );
       renderTimeline(res.events || []);
     } catch (err) {
       showToast(err.message || 'Failed to load timeline', 'error');
@@ -1069,7 +1110,7 @@ $('exportJsonBtn').onclick = () => {
   window.open(`/api/reports/export?format=json&childId=${state.currentChildId}`, '_blank');
 };
 
-// Quick Refresh (Instant manual trigger)
+// Quick Refresh (Instant manual trigger + signal child background service)
 const qRefresh = $('quickRefreshBtn');
 if (qRefresh) {
   qRefresh.onclick = async () => {
@@ -1078,11 +1119,35 @@ if (qRefresh) {
     qRefresh.disabled = true;
     try {
       const targetId = state.currentChildId || '';
-      const data = await api(`/api/dashboard?childId=${targetId}&_t=${Date.now()}`);
+      if (targetId) {
+        await api('/api/sync/request', {
+          method: 'POST',
+          body: JSON.stringify({ childId: targetId })
+        }).catch(() => {});
+      }
+      const data = await api(dashboardUrl(targetId, `&_t=${Date.now()}`));
       if (data && data.child) {
+        const prevSync = data.child.lastSyncAt || 0;
         renderDashboard(data);
         const mins = Math.round((data.summary?.totalScreenTimeMs || 0) / 60000);
-        showToast(`⚡ Refreshed: ${data.child.name} (${mins}m screen time, ${data.summary?.totalAppsUsed || 0} apps)`, 'success');
+        showToast(`⚡ Refresh requested: ${data.child.name} (${mins}m screen time). Syncing device...`, 'info');
+        // Follow-up checks to pick up child device's background upload within seconds
+        [2500, 6000, 11000].forEach(delay => {
+          setTimeout(() => {
+            if (!state.sessionToken || $('dashboardSection').style.display === 'none') return;
+            api(dashboardUrl(state.currentChildId || targetId, `&_t=${Date.now()}`))
+              .then(fresh => {
+                if (fresh && fresh.child) {
+                  renderDashboard(fresh);
+                  if ((fresh.child.lastSyncAt || 0) > prevSync) {
+                    const fMins = Math.round((fresh.summary?.totalScreenTimeMs || 0) / 60000);
+                    showToast(`📲 Live Data Updated: ${fresh.child.name} (${fMins}m screen time)`, 'success');
+                  }
+                }
+              })
+              .catch(() => {});
+          }, delay);
+        });
       } else {
         await initDashboard();
         showToast('⚡ Refreshed: Dashboard synchronized with server', 'success');
@@ -1514,6 +1579,6 @@ setLanguage(state.lang);
 document.addEventListener('click', (e) => {
   const btn = e.target.closest('a[href*="/download/apk"], a[href*="KidSafe-Monitor.apk"], #downloadApkHeaderBtn');
   if (btn) {
-    showToast('📥 Starting download: KidSafe-Monitor.apk (v1.0.7)... Check your downloads!', 'success');
+    showToast('📥 Starting download: KidSafe-Monitor.apk (v1.0.8)... Check your downloads!', 'success');
   }
 });

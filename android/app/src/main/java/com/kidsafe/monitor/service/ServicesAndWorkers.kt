@@ -9,30 +9,43 @@ import android.app.Service
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.os.BatteryManager
 import android.os.Build
 import android.os.IBinder
+import android.os.PowerManager
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
 import androidx.work.*
 import com.kidsafe.monitor.MainActivity
+import com.kidsafe.monitor.UsageCollector
 import com.kidsafe.monitor.data.local.AppDatabase
 import com.kidsafe.monitor.data.local.DailyReportEntity
 import com.kidsafe.monitor.data.local.SecurePrefs
 import com.kidsafe.monitor.data.local.TimelineEventEntity
 import com.kidsafe.monitor.data.remote.*
-import com.kidsafe.monitor.UsageCollector
 import java.util.concurrent.TimeUnit
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.withContext
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlinx.coroutines.*
+
+enum class SyncOutcome {
+    SUCCESS,
+    RETRY,
+    PERMANENT_FAILURE
+}
 
 object MonitorManager {
     private const val CHANNEL_ID = "kidsafe_persistent_monitoring"
     private const val NOTIFICATION_ID = 2001
     private const val WORK_NAME = "kidsafe_periodic_sync_work"
+    internal const val FOREGROUND_NOTIFICATION_ID = NOTIFICATION_ID
+
+    private val syncInFlight = AtomicBoolean(false)
+    @Volatile
+    internal var lastSyncSuccessAt: Long = 0L
 
     fun isConsentGranted(context: Context): Boolean {
         return context.getSharedPreferences("kidsafe_prefs", Context.MODE_PRIVATE)
@@ -81,7 +94,7 @@ object MonitorManager {
         return NotificationCompat.Builder(context, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.ic_menu_info_details)
             .setContentTitle("KidSafe Monitoring is Active")
-            .setContentText("App usage is logged for parent dashboard. Tap to manage or stop.")
+            .setContentText("App usage is synced in background for parent dashboard.")
             .setOngoing(true)
             .setPriority(NotificationCompat.PRIORITY_LOW)
             .setContentIntent(pendingIntent)
@@ -93,7 +106,6 @@ object MonitorManager {
 
         val notification = buildMonitoringNotification(context)
 
-        // Start genuine ForegroundService when permitted (gracefully fall back to notification if called from background)
         try {
             val svcIntent = Intent(context, KidSafeMonitoringService::class.java)
             ContextCompat.startForegroundService(context, svcIntent)
@@ -155,43 +167,33 @@ object MonitorManager {
         nm.cancel(NOTIFICATION_ID)
     }
 
-    internal const val FOREGROUND_NOTIFICATION_ID = NOTIFICATION_ID
-}
+    suspend fun shouldSyncRemote(context: Context): Boolean {
+        return withContext(Dispatchers.IO) {
+            try {
+                val prefs = context.getSharedPreferences("kidsafe_prefs", Context.MODE_PRIVATE)
+                val rawUrl = prefs.getString("server_url", "https://kidsafe.railplus.in")?.trim()?.trimEnd('/') ?: "https://kidsafe.railplus.in"
+                val serverUrl = if (rawUrl.isBlank()) "https://kidsafe.railplus.in" else rawUrl
+                val deviceToken = SecurePrefs.getSecret(context, "device_token").trim()
+                val childId = prefs.getString("child_id", "")?.trim() ?: ""
 
-class KidSafeMonitoringService : Service() {
-    override fun onBind(intent: Intent?): IBinder? = null
+                if (deviceToken.isBlank() || childId.isBlank() || !serverUrl.startsWith("https://")) {
+                    return@withContext false
+                }
 
-    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (!MonitorManager.isConsentGranted(this)) {
-            stopSelf()
-            return START_NOT_STICKY
+                val resp = ApiClient.create(serverUrl).pingDevice("Bearer $deviceToken")
+                resp.isSuccessful && (resp.body()?.shouldSyncNow == true)
+            } catch (_: Exception) {
+                false
+            }
         }
-
-        val notification = MonitorManager.buildMonitoringNotification(this)
-        val serviceType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
-        } else {
-            0
-        }
-        ServiceCompat.startForeground(this, MonitorManager.FOREGROUND_NOTIFICATION_ID, notification, serviceType)
-        return START_STICKY
     }
 
-    override fun onDestroy() {
-        ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
-        super.onDestroy()
-    }
-}
-
-class KidSafeSyncWorker(
-    context: Context,
-    workerParams: WorkerParameters
-) : CoroutineWorker(context, workerParams) {
-
-    override suspend fun doWork(): Result = withContext(Dispatchers.IO) {
-        val context = applicationContext
-        if (!MonitorManager.isConsentGranted(context) || !UsageCollector.granted(context)) {
-            return@withContext Result.success()
+    suspend fun performSync(context: Context): SyncOutcome = withContext(Dispatchers.IO) {
+        if (!isConsentGranted(context) || !UsageCollector.granted(context)) {
+            return@withContext SyncOutcome.SUCCESS
+        }
+        if (!syncInFlight.compareAndSet(false, true)) {
+            return@withContext SyncOutcome.SUCCESS
         }
 
         try {
@@ -209,7 +211,6 @@ class KidSafeSyncWorker(
             var finalScreenTime = rawScreenTime
             var finalUnlocks = rawUnlocks
 
-            // If phone is currently locked or usageStats returned 0ms, preserve previous valid usage
             if (rawScreenTime == 0L && cachedReport != null && cachedReport.totalScreenTimeMs > 0L) {
                 try {
                     activeReportJson = org.json.JSONObject(cachedReport.payloadJson)
@@ -251,32 +252,27 @@ class KidSafeSyncWorker(
                 db.activityDao().insertTimelineEvents(timelineList)
             }
 
-            // 3. Sync to Backend (Ensures persistent upload to cloud server)
+            // 3. Sync to Backend
             val prefs = context.getSharedPreferences("kidsafe_prefs", Context.MODE_PRIVATE)
             val rawUrl = prefs.getString("server_url", "https://kidsafe.railplus.in")?.trim()?.trimEnd('/') ?: "https://kidsafe.railplus.in"
             val serverUrl = if (rawUrl.isBlank()) "https://kidsafe.railplus.in" else rawUrl
 
-            val rawToken = SecurePrefs.getSecret(context, "device_token").trim()
-            val deviceToken = rawToken
-
-            val rawChildId = prefs.getString("child_id", "")?.trim() ?: ""
-            val childId = rawChildId
+            val deviceToken = SecurePrefs.getSecret(context, "device_token").trim()
+            val childId = prefs.getString("child_id", "")?.trim() ?: ""
 
             if (deviceToken.isNotBlank() && childId.isNotBlank() && serverUrl.startsWith("https://")) {
                 val api = ApiClient.create(serverUrl)
 
-                // Read real battery level accurately
                 val bm = context.getSystemService(Context.BATTERY_SERVICE) as? BatteryManager
                 val cap = bm?.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY) ?: -1
                 val batteryLevel = if (cap in 1..100) cap else {
-                    val bFilter = android.content.IntentFilter(Intent.ACTION_BATTERY_CHANGED)
+                    val bFilter = IntentFilter(Intent.ACTION_BATTERY_CHANGED)
                     val bIntent = context.registerReceiver(null, bFilter)
                     val level = bIntent?.getIntExtra(BatteryManager.EXTRA_LEVEL, -1) ?: -1
                     val scale = bIntent?.getIntExtra(BatteryManager.EXTRA_SCALE, -1) ?: -1
                     if (level >= 0 && scale > 0) ((level / scale.toFloat()) * 100).toInt().coerceIn(1, 100) else 75
                 }
 
-                // Convert to remote models
                 val appsArray = activeReportJson.optJSONArray("apps") ?: org.json.JSONArray()
                 val remoteApps = mutableListOf<RemoteAppUsage>()
                 for (i in 0 until appsArray.length()) {
@@ -316,13 +312,15 @@ class KidSafeSyncWorker(
 
                 val response = api.uploadReport("Bearer $deviceToken", request)
                 if (response.code() == 401 || response.code() == 404) {
-                    return@withContext Result.failure()
+                    return@withContext SyncOutcome.PERMANENT_FAILURE
                 }
                 if (!response.isSuccessful) {
-                    return@withContext Result.retry()
+                    return@withContext SyncOutcome.RETRY
                 }
 
-                // Check and update limits from backend
+                lastSyncSuccessAt = System.currentTimeMillis()
+
+                // Fetch updated limits from backend
                 val limitsRes = api.fetchLimits("Bearer $deviceToken", childId)
                 if (limitsRes.isSuccessful && limitsRes.body() != null) {
                     val limitsEntities = limitsRes.body()!!.limits.map {
@@ -338,20 +336,154 @@ class KidSafeSyncWorker(
                 }
             }
 
-            MonitorManager.showPersistentNotification(context)
-            Result.success()
+            SyncOutcome.SUCCESS
         } catch (e: Exception) {
             e.printStackTrace()
-            Result.retry()
+            SyncOutcome.RETRY
+        } finally {
+            syncInFlight.set(false)
+        }
+    }
+}
+
+class KidSafeMonitoringService : Service() {
+
+    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private var syncJob: Job? = null
+    private var receiverRegistered = false
+
+    private val screenReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            val act = intent?.action ?: return
+            if (act == Intent.ACTION_SCREEN_ON || act == Intent.ACTION_USER_PRESENT || act == Intent.ACTION_SCREEN_OFF) {
+                serviceScope.launch {
+                    MonitorManager.performSync(applicationContext)
+                }
+            }
+        }
+    }
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onCreate() {
+        super.onCreate()
+        try {
+            val filter = IntentFilter().apply {
+                addAction(Intent.ACTION_SCREEN_ON)
+                addAction(Intent.ACTION_USER_PRESENT)
+                addAction(Intent.ACTION_SCREEN_OFF)
+            }
+            ContextCompat.registerReceiver(this, screenReceiver, filter, ContextCompat.RECEIVER_EXPORTED)
+            receiverRegistered = true
+        } catch (_: Exception) {}
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (!MonitorManager.isConsentGranted(this)) {
+            stopSelf()
+            return START_NOT_STICKY
+        }
+
+        val notification = MonitorManager.buildMonitoringNotification(this)
+        val serviceType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+        } else {
+            0
+        }
+        ServiceCompat.startForeground(this, MonitorManager.FOREGROUND_NOTIFICATION_ID, notification, serviceType)
+
+        startBackgroundLoop()
+        return START_STICKY
+    }
+
+    private fun startBackgroundLoop() {
+        if (syncJob?.isActive == true) return
+
+        syncJob = serviceScope.launch {
+            // Immediate sync when service starts
+            MonitorManager.performSync(applicationContext)
+
+            var lastIdlePingAt = System.currentTimeMillis()
+            while (isActive && MonitorManager.isConsentGranted(applicationContext)) {
+                val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
+                val isInteractive = pm?.isInteractive ?: true
+
+                if (isInteractive) {
+                    delay(10_000L) // Check every 10s while screen is active
+                    val now = System.currentTimeMillis()
+                    val age = now - MonitorManager.lastSyncSuccessAt
+                    if (age >= 45_000L || MonitorManager.shouldSyncRemote(applicationContext)) {
+                        MonitorManager.performSync(applicationContext)
+                    }
+                } else {
+                    delay(15_000L) // Zero-network local wake check while screen is off
+                    val now = System.currentTimeMillis()
+                    if (now - lastIdlePingAt >= 360_000L) { // Every 6 mins when locked so cloud DB can scale to zero
+                        lastIdlePingAt = now
+                        if (MonitorManager.shouldSyncRemote(applicationContext)) {
+                            MonitorManager.performSync(applicationContext)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        // Android 15 (API 35) dataSync 6-hour runtime limit safety: stop cleanly; WorkManager & ScreenReceiver resume later
+        MonitorManager.schedulePeriodicSync(applicationContext)
+        stopSelf()
+    }
+
+    override fun onDestroy() {
+        syncJob?.cancel()
+        serviceScope.cancel()
+        if (receiverRegistered) {
+            try {
+                unregisterReceiver(screenReceiver)
+            } catch (_: Exception) {}
+            receiverRegistered = false
+        }
+        ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+        super.onDestroy()
+    }
+}
+
+class KidSafeSyncWorker(
+    context: Context,
+    workerParams: WorkerParameters
+) : CoroutineWorker(context, workerParams) {
+
+    override suspend fun doWork(): Result {
+        val context = applicationContext
+        if (!MonitorManager.isConsentGranted(context) || !UsageCollector.granted(context)) {
+            return Result.success()
+        }
+
+        val outcome = MonitorManager.performSync(context)
+        if (outcome == SyncOutcome.SUCCESS) {
+            val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager
+            if (pm?.isInteractive == true) {
+                MonitorManager.showPersistentNotification(context)
+            }
+        }
+
+        return when (outcome) {
+            SyncOutcome.SUCCESS -> Result.success()
+            SyncOutcome.RETRY -> Result.retry()
+            SyncOutcome.PERMANENT_FAILURE -> Result.failure()
         }
     }
 }
 
 class BootReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
-        if (intent.action == Intent.ACTION_BOOT_COMPLETED) {
+        if (intent.action == Intent.ACTION_BOOT_COMPLETED ||
+            intent.action == Intent.ACTION_MY_PACKAGE_REPLACED
+        ) {
             MonitorManager.showPersistentNotification(context)
             MonitorManager.schedulePeriodicSync(context)
+            MonitorManager.syncNow(context)
         }
     }
 }

@@ -142,6 +142,7 @@ function mapChildRow(r) {
     batteryLevel: r.battery_level !== null && r.battery_level !== undefined ? Number(r.battery_level) : null,
     isOnline: !!r.is_online,
     lastSyncAt: Number(r.last_sync_at) || 0,
+    syncRequestedAt: Number(r.sync_requested_at) || 0,
     dailyLimitMinutes: Number(r.daily_limit_minutes) || 120,
     createdAt: Number(r.created_at) || 0
   };
@@ -351,9 +352,11 @@ async function ensurePgReady() {
           battery_level INTEGER,
           is_online BOOLEAN DEFAULT FALSE,
           last_sync_at BIGINT DEFAULT 0,
+          sync_requested_at BIGINT DEFAULT 0,
           daily_limit_minutes INTEGER DEFAULT 120,
           created_at BIGINT DEFAULT 0
         );
+        ALTER TABLE children ADD COLUMN IF NOT EXISTS sync_requested_at BIGINT DEFAULT 0;
         CREATE INDEX IF NOT EXISTS idx_children_parent ON children (parent_id);
 
         CREATE TABLE IF NOT EXISTS devices (
@@ -819,6 +822,22 @@ async function upsertChild(child) {
   if (idx !== -1) memDb.children[idx] = Object.assign(memDb.children[idx], child);
   else memDb.children.push(child);
   if (!memDb.limits[child.id]) memDb.limits[child.id] = [];
+  await saveFallbackDb();
+  return child;
+}
+
+async function requestChildSync(childId, timestamp = Date.now()) {
+  if (!childId) return null;
+  if (isPgActive()) {
+    const res = await getPgPool().query(
+      'UPDATE children SET sync_requested_at = $2 WHERE id = $1 RETURNING *',
+      [childId, Number(timestamp)]
+    );
+    return mapChildRow(res.rows[0]);
+  }
+  const child = memDb.children.find(c => c.id === childId);
+  if (!child) return null;
+  child.syncRequestedAt = Number(timestamp);
   await saveFallbackDb();
   return child;
 }
@@ -1589,6 +1608,7 @@ module.exports = {
   getChildrenByParent,
   getChildById,
   upsertChild,
+  requestChildSync,
   deleteChild,
   syncMissingChildren,
   getDevicesByParent,

@@ -64,6 +64,11 @@ class MainActivity : ComponentActivity() {
             registerReceiver(screenReceiver, filter)
         } catch (_: Exception) {}
 
+        if (com.kidsafe.monitor.service.MonitorManager.isConsentGranted(this)) {
+            com.kidsafe.monitor.service.MonitorManager.showPersistentNotification(this)
+            com.kidsafe.monitor.service.MonitorManager.schedulePeriodicSync(this)
+        }
+
         setContent {
             KidSafeTheme {
                 val context = this

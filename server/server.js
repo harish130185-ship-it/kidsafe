@@ -409,11 +409,11 @@ async function requestHandler(req, res) {
     if (req.method === 'GET' && (pathname === '/api/app-version' || pathname === '/api/version')) {
       const versionInfo = {
         ok: true,
-        versionName: process.env.LATEST_APP_VERSION || '1.0.7',
-        versionCode: parseInt(process.env.LATEST_VERSION_CODE || '8', 10),
+        versionName: process.env.LATEST_APP_VERSION || '1.0.8',
+        versionCode: parseInt(process.env.LATEST_VERSION_CODE || '9', 10),
         downloadUrl: '/download/apk',
-        releaseNotes: 'KidSafe Monitor Play Store compliance release with encrypted storage and prominent disclosures',
-        publishedAt: '2026-11-28T14:15:00Z'
+        releaseNotes: 'KidSafe Monitor update with automatic background sync and instant remote refresh',
+        publishedAt: '2026-11-28T16:25:00Z'
       };
       return respond(res, 200, versionInfo);
     }
@@ -1085,12 +1085,12 @@ async function requestHandler(req, res) {
           name: e.name || cat.name,
           event: e.event || 'opened',
           time: Number(e.time) || Date.now(),
-          durationMs: e.durationMs ? Number(e.durationMs) : undefined,
+          durationMs: e.durationMs !== undefined && e.durationMs !== null ? Number(e.durationMs) : undefined,
           category: cat.category,
           confidence: e.confidence || 'high',
           source: e.source || 'UsageStats'
         };
-      });
+      }).sort((a, b) => Number(b.time || 0) - Number(a.time || 0));
 
       const existing = await dbStore.getReportForChildDay(childId, day);
       const shouldKeepExistingApps = formattedApps.length === 0 && existing && existing.apps && existing.apps.length > 0;
@@ -1192,6 +1192,28 @@ async function requestHandler(req, res) {
 
       const limits = await dbStore.getLimitsForChild(childId);
       return respond(res, 200, { limits });
+    }
+
+    // Device heartbeat / lightweight sync-request poll (called by background service on child phone)
+    if (req.method === 'GET' && pathname === '/api/device/ping') {
+      const authHeader = (req.headers.authorization || '').replace(/^Bearer\s+/i, '').trim();
+      const device = authHeader ? await dbStore.findDeviceByToken(authHeader) : null;
+      if (!device || device.isRevoked) {
+        return respond(res, 401, { error: 'Unauthorized or revoked device' });
+      }
+      const child = await dbStore.getChildById(device.childId);
+      if (!child) {
+        return respond(res, 404, { error: 'Child profile not found' });
+      }
+      const syncRequestedAt = Number(child.syncRequestedAt) || 0;
+      const lastSyncAt = Number(child.lastSyncAt) || 0;
+      return respond(res, 200, {
+        ok: true,
+        childId: child.id,
+        syncRequestedAt,
+        lastSyncAt,
+        shouldSyncNow: syncRequestedAt > lastSyncAt
+      });
     }
 
     // 13. PROTECTED PARENT MIDDLEWARE (for remaining routes)
@@ -1326,8 +1348,10 @@ async function requestHandler(req, res) {
         });
       }
 
-      const todayStr = new Date().toISOString().slice(0, 10);
-      const yesterdayStr = new Date(Date.now() - DAY_MS).toISOString().slice(0, 10);
+      const qToday = url.searchParams.get('today');
+      const qYesterday = url.searchParams.get('yesterday');
+      const todayStr = /^\d{4}-\d{2}-\d{2}$/.test(qToday || '') ? qToday : new Date().toISOString().slice(0, 10);
+      const yesterdayStr = /^\d{4}-\d{2}-\d{2}$/.test(qYesterday || '') ? qYesterday : new Date(Date.now() - DAY_MS).toISOString().slice(0, 10);
 
       const [childReports, alerts, limits] = await Promise.all([
         dbStore.getReportsForChild(child.id),
@@ -1427,6 +1451,10 @@ async function requestHandler(req, res) {
       const minutesAgo = Number.isFinite(timeSinceSync) ? Math.max(0, Math.round(timeSinceSync / 60000)) : null;
       const lastSyncFormatted = minutesAgo === null ? 'Never' : (minutesAgo === 0 ? 'Just now' : `${minutesAgo}m ago`);
 
+      const sortedTimeline = [...(todayReport.timeline || [])]
+        .sort((a, b) => Number(b.time || 0) - Number(a.time || 0))
+        .slice(0, 50);
+
       return respond(res, 200, {
         child: { ...child, lastSync: child.lastSyncAt },
         parent: safeParent,
@@ -1464,10 +1492,22 @@ async function requestHandler(req, res) {
           categoryBreakdown: catTotals
         },
         mostUsedApps: (todayReport.apps || []).slice(0, 8),
-        timeline: (todayReport.timeline || []).slice(0, 20),
+        timeline: sortedTimeline,
         alerts,
         limits
       });
+    }
+
+    // 16b. POST /api/sync/request: Parent asks child device background service to sync immediately
+    if (req.method === 'POST' && pathname === '/api/sync/request') {
+      const body = JSON.parse(await read(req));
+      const parentChildren = await dbStore.getChildrenByParent(parentUser.id);
+      const targetChild = parentChildren.find(c => c.id === body.childId) || parentChildren[0];
+      if (!targetChild) return respond(res, 404, { error: 'Child profile not found' });
+
+      const ts = Date.now();
+      await dbStore.requestChildSync(targetChild.id, ts);
+      return respond(res, 200, { ok: true, childId: targetChild.id, syncRequestedAt: ts });
     }
 
     // 17. GET /api/timeline: Activity Timeline Filter
@@ -1479,8 +1519,10 @@ async function requestHandler(req, res) {
 
       const filter = url.searchParams.get('filter') || 'today';
       const customDate = url.searchParams.get('date');
-      const todayStr = new Date().toISOString().slice(0, 10);
-      const yesterdayStr = new Date(Date.now() - DAY_MS).toISOString().slice(0, 10);
+      const qToday = url.searchParams.get('today');
+      const qYesterday = url.searchParams.get('yesterday');
+      const todayStr = /^\d{4}-\d{2}-\d{2}$/.test(qToday || '') ? qToday : new Date().toISOString().slice(0, 10);
+      const yesterdayStr = /^\d{4}-\d{2}-\d{2}$/.test(qYesterday || '') ? qYesterday : new Date(Date.now() - DAY_MS).toISOString().slice(0, 10);
 
       const childReports = await dbStore.getReportsForChild(targetChild.id);
       let events = [];
@@ -1492,16 +1534,17 @@ async function requestHandler(req, res) {
       } else if (filter === 'custom' && customDate) {
         events = childReports[customDate]?.timeline || [];
       } else if (filter === 'week') {
+        const baseMs = new Date(`${todayStr}T00:00:00Z`).getTime();
         for (let i = 0; i < 7; i++) {
-          const dStr = new Date(Date.now() - i * DAY_MS).toISOString().slice(0, 10);
+          const dStr = new Date(baseMs - i * DAY_MS).toISOString().slice(0, 10);
           if (childReports[dStr]?.timeline) {
             events.push(...childReports[dStr].timeline);
           }
         }
       }
 
-      events.sort((a, b) => b.time - a.time);
-      return respond(res, 200, { childId: targetChild.id, filter, count: events.length, events });
+      events = [...events].sort((a, b) => Number(b.time || 0) - Number(a.time || 0));
+      return respond(res, 200, { childId: targetChild.id, filter, count: events.length, events: events.slice(0, 100) });
     }
 
     // 18. POST /api/limits: Save single app limit or bulk limits + daily allowance

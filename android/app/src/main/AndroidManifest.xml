@@ -37,12 +37,13 @@
             </intent-filter>
         </activity>
 
-        <!-- Boot Receiver for persistent background schedule -->
+        <!-- Boot & App-Update Receiver for persistent background schedule -->
         <receiver
             android:name=".service.BootReceiver"
             android:exported="false">
             <intent-filter>
                 <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
             </intent-filter>
         </receiver>
 

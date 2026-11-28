@@ -10,7 +10,10 @@ class KidSafeApplication : Application() {
 
     override fun onCreate() {
         super.onCreate()
-        // Initialize background monitoring schedule if guardian consent is active
-        MonitorManager.schedulePeriodicSync(this)
+        // Initialize background monitoring schedule and foreground service if guardian consent is active
+        if (MonitorManager.isConsentGranted(this)) {
+            MonitorManager.schedulePeriodicSync(this)
+            MonitorManager.showPersistentNotification(this)
+        }
     }
 }

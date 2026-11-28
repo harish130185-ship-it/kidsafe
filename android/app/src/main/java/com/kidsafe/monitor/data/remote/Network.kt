@@ -90,6 +90,14 @@ data class AppVersionResponse(
     @SerializedName("releaseNotes") val releaseNotes: String? = null
 )
 
+data class DevicePingResponse(
+    @SerializedName("ok") val ok: Boolean = false,
+    @SerializedName("childId") val childId: String? = null,
+    @SerializedName("syncRequestedAt") val syncRequestedAt: Long = 0L,
+    @SerializedName("lastSyncAt") val lastSyncAt: Long = 0L,
+    @SerializedName("shouldSyncNow") val shouldSyncNow: Boolean = false
+)
+
 interface KidSafeApiService {
     @POST("api/upload")
     suspend fun uploadReport(
@@ -102,6 +110,11 @@ interface KidSafeApiService {
         @Header("Authorization") bearerToken: String,
         @Query("childId") childId: String
     ): Response<LimitsResponse>
+
+    @GET("api/device/ping")
+    suspend fun pingDevice(
+        @Header("Authorization") bearerToken: String
+    ): Response<DevicePingResponse>
 
     @POST("api/pairing/claim")
     suspend fun claimPairing(
