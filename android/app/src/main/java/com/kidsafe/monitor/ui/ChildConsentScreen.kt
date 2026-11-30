@@ -471,64 +471,13 @@ fun ChildConsentScreen(
                         pairingMessage = null
 
                         coroutineScope.launch {
-                            try {
-                                val api = ApiClient.create(cleanUrl)
-                                var appGuid = prefs.getString("app_guid", null)
-                                if (appGuid == null) {
-                                    appGuid = UUID.randomUUID().toString()
-                                    prefs.edit().putString("app_guid", appGuid).apply()
-                                }
-
-                                val bm = context.getSystemService(Context.BATTERY_SERVICE) as? android.os.BatteryManager
-                                val bat = bm?.getIntProperty(android.os.BatteryManager.BATTERY_PROPERTY_CAPACITY) ?: -1
-                                val batteryLevel = if (bat in 1..100) bat else null
-
-                                val resp = api.claimPairing(
-                                    ClaimPairingRequest(
-                                        pairingCode = code,
-                                        deviceName = "${Build.MANUFACTURER} ${Build.MODEL}",
-                                        deviceModel = Build.MODEL,
-                                        androidVersion = Build.VERSION.RELEASE,
-                                        appGuid = appGuid,
-                                        batteryLevel = batteryLevel
-                                    )
-                                )
-
-                                if (resp.isSuccessful && resp.body()?.ok == true) {
-                                    val body = resp.body()!!
-                                    val token = body.deviceToken?.trim().orEmpty()
-                                    val cId = body.childId?.trim().orEmpty()
-                                    val cName = body.childName?.trim().orEmpty().ifBlank { "Child" }
-
-                                    if (token.isBlank() || cId.isBlank()) {
-                                        pairingSuccess = false
-                                        pairingMessage = "Invalid pairing response from server"
-                                        return@launch
-                                    }
-
-                                    prefs.edit()
-                                        .putString("server_url", cleanUrl)
-                                        .putString("child_id", cId)
-                                        .putString("child_name", cName)
-                                        .apply()
-                                    SecurePrefs.putSecret(context, "device_token", token)
-
-                                    deviceToken = token
-                                    pairedChildName = cName
-                                    pairingSuccess = true
-                                    pairingMessage = "Successfully paired with Parent for $cName!"
-
-                                    // Trigger immediate instant sync
-                                    MonitorManager.syncNow(context)
-                                } else {
-                                    pairingSuccess = false
-                                    pairingMessage = resp.body()?.error ?: "Invalid or expired pairing code"
-                                }
-                            } catch (e: Exception) {
-                                pairingSuccess = false
-                                pairingMessage = "Connection failed: ${e.message}"
-                            } finally {
-                                isPairingLoading = false
+                            val (ok, msg) = MonitorManager.claimPairingCode(context, cleanUrl, code)
+                            pairingSuccess = ok
+                            pairingMessage = msg
+                            isPairingLoading = false
+                            if (ok) {
+                                deviceToken = SecurePrefs.getSecret(context, "device_token")
+                                pairedChildName = prefs.getString("child_name", "Child") ?: "Child"
                             }
                         }
                     },
@@ -573,9 +522,7 @@ fun ChildConsentScreen(
                     Button(
                         onClick = {
                             showUsageDisclosureDialog = false
-                            context.startActivity(Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS).apply {
-                                flags = Intent.FLAG_ACTIVITY_NEW_TASK
-                            })
+                            MonitorManager.openUsageAccessSettings(context)
                         },
                         colors = ButtonDefaults.buttonColors(containerColor = IndigoPrimary)
                     ) {
@@ -608,14 +555,7 @@ fun ChildConsentScreen(
                             fontWeight = FontWeight.Medium
                         )
                         TextButton(
-                            onClick = {
-                                context.startActivity(
-                                    Intent(
-                                        Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
-                                        Uri.parse("package:${context.packageName}")
-                                    ).apply { flags = Intent.FLAG_ACTIVITY_NEW_TASK }
-                                )
-                            },
+                            onClick = { MonitorManager.openBatteryUnrestrictedSettings(context) },
                             contentPadding = PaddingValues(0.dp)
                         ) {
                             Text("If Grayed Out: Open App Info", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = IndigoPrimary)
@@ -626,9 +566,7 @@ fun ChildConsentScreen(
                     Button(
                         onClick = {
                             showAccessibilityDisclosureDialog = false
-                            context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS).apply {
-                                flags = Intent.FLAG_ACTIVITY_NEW_TASK
-                            })
+                            MonitorManager.openAccessibilitySettings(context)
                         },
                         colors = ButtonDefaults.buttonColors(containerColor = IndigoPrimary)
                     ) {
@@ -721,20 +659,7 @@ fun ChildConsentScreen(
                     }
                     if (!hasOverlayAccess) {
                         OutlinedButton(
-                            onClick = {
-                                try {
-                                    context.startActivity(
-                                        Intent(
-                                            Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
-                                            Uri.parse("package:${context.packageName}")
-                                        ).apply { flags = Intent.FLAG_ACTIVITY_NEW_TASK }
-                                    )
-                                } catch (_: Exception) {
-                                    context.startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION).apply {
-                                        flags = Intent.FLAG_ACTIVITY_NEW_TASK
-                                    })
-                                }
-                            },
+                            onClick = { MonitorManager.openOverlaySettings(context) },
                             shape = RoundedCornerShape(10.dp)
                         ) {
                             Text("Allow", fontSize = 12.sp)

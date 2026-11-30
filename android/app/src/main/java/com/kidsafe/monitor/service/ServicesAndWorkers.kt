@@ -32,6 +32,7 @@ import com.kidsafe.monitor.data.local.DailyReportEntity
 import com.kidsafe.monitor.data.local.SecurePrefs
 import com.kidsafe.monitor.data.local.TimelineEventEntity
 import com.kidsafe.monitor.data.remote.*
+import java.util.UUID
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.*
@@ -64,6 +65,118 @@ object MonitorManager {
             pm.isIgnoringBatteryOptimizations(context.packageName)
         } catch (_: Exception) {
             true
+        }
+    }
+
+    fun openUsageAccessSettings(context: Context) {
+        val targeted = Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS).apply {
+            data = Uri.fromParts("package", context.packageName, null)
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK
+        }
+        try {
+            if (targeted.resolveActivity(context.packageManager) != null) {
+                context.startActivity(targeted)
+                return
+            }
+        } catch (_: Exception) {}
+        try {
+            context.startActivity(Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS).apply {
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK
+            })
+        } catch (_: Exception) {
+            openBatteryUnrestrictedSettings(context)
+        }
+    }
+
+    fun openAccessibilitySettings(context: Context) {
+        try {
+            context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS).apply {
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK
+            })
+        } catch (_: Exception) {
+            openBatteryUnrestrictedSettings(context)
+        }
+    }
+
+    fun openOverlaySettings(context: Context) {
+        try {
+            context.startActivity(
+                Intent(
+                    Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                    Uri.parse("package:${context.packageName}")
+                ).apply { flags = Intent.FLAG_ACTIVITY_NEW_TASK }
+            )
+        } catch (_: Exception) {
+            try {
+                context.startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION).apply {
+                    flags = Intent.FLAG_ACTIVITY_NEW_TASK
+                })
+            } catch (_: Exception) {
+                openBatteryUnrestrictedSettings(context)
+            }
+        }
+    }
+
+    suspend fun claimPairingCode(
+        context: Context,
+        rawServerUrl: String,
+        pairingCode: String
+    ): Pair<Boolean, String> = withContext(Dispatchers.IO) {
+        val code = pairingCode.trim()
+        if (code.length < 4) {
+            return@withContext Pair(false, "Please enter a valid 6-digit pairing code")
+        }
+        val cleanUrl = rawServerUrl.trim().trimEnd('/').ifBlank { "https://kidsafe.railplus.in" }
+        if (!cleanUrl.startsWith("https://")) {
+            return@withContext Pair(false, "Server URL must use HTTPS (https://...)")
+        }
+
+        try {
+            val prefs = context.getSharedPreferences("kidsafe_prefs", Context.MODE_PRIVATE)
+            var appGuid = prefs.getString("app_guid", null)
+            if (appGuid == null) {
+                appGuid = UUID.randomUUID().toString()
+                prefs.edit().putString("app_guid", appGuid).apply()
+            }
+
+            val bm = context.getSystemService(Context.BATTERY_SERVICE) as? BatteryManager
+            val bat = bm?.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY) ?: -1
+            val batteryLevel = if (bat in 1..100) bat else null
+
+            val resp = ApiClient.create(cleanUrl).claimPairing(
+                ClaimPairingRequest(
+                    pairingCode = code,
+                    deviceName = "${Build.MANUFACTURER} ${Build.MODEL}",
+                    deviceModel = Build.MODEL,
+                    androidVersion = Build.VERSION.RELEASE,
+                    appGuid = appGuid,
+                    batteryLevel = batteryLevel
+                )
+            )
+
+            if (resp.isSuccessful && resp.body()?.ok == true) {
+                val body = resp.body()!!
+                val token = body.deviceToken?.trim().orEmpty()
+                val cId = body.childId?.trim().orEmpty()
+                val cName = body.childName?.trim().orEmpty().ifBlank { "Child" }
+
+                if (token.isBlank() || cId.isBlank()) {
+                    return@withContext Pair(false, "Invalid pairing response from server")
+                }
+
+                prefs.edit()
+                    .putString("server_url", cleanUrl)
+                    .putString("child_id", cId)
+                    .putString("child_name", cName)
+                    .apply()
+                SecurePrefs.putSecret(context, "device_token", token)
+                syncNow(context)
+                Pair(true, "Linked with $cName!")
+            } else {
+                Pair(false, resp.body()?.error ?: "Invalid or expired pairing code")
+            }
+        } catch (e: Exception) {
+            Pair(false, "Connection failed: ${e.message ?: "Network error"}")
         }
     }
 

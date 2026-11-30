@@ -411,11 +411,11 @@ async function requestHandler(req, res) {
     if (req.method === 'GET' && (pathname === '/api/app-version' || pathname === '/api/version')) {
       const versionInfo = {
         ok: true,
-        versionName: process.env.LATEST_APP_VERSION || '1.0.11',
-        versionCode: parseInt(process.env.LATEST_VERSION_CODE || '12', 10),
+        versionName: process.env.LATEST_APP_VERSION || '1.0.12',
+        versionCode: parseInt(process.env.LATEST_VERSION_CODE || '13', 10),
         downloadUrl: '/download/apk',
-        releaseNotes: 'KidSafe Monitor update with persistent background sync, Battery Unrestricted setup, and reliable app lock',
-        publishedAt: '2026-11-30T14:35:00Z'
+        releaseNotes: 'KidSafe Monitor update with 1-screen Quick Setup checklist, inline pairing, and persistent background protection',
+        publishedAt: '2026-11-30T15:15:00Z'
       };
       return respond(res, 200, versionInfo);
     }

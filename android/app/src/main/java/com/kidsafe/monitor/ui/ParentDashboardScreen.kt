@@ -11,10 +11,14 @@ import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
@@ -26,14 +30,18 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.kidsafe.monitor.UsageCollector
 import com.kidsafe.monitor.data.local.AppDatabase
+import com.kidsafe.monitor.data.local.SecurePrefs
 import com.kidsafe.monitor.data.remote.ApiClient
 import com.kidsafe.monitor.service.MonitorManager
 import com.kidsafe.monitor.ui.theme.*
@@ -60,7 +68,17 @@ fun ParentDashboardScreen(
     val context = LocalContext.current
     val coroutineScope = rememberCoroutineScope()
     val prefs = remember { context.getSharedPreferences("kidsafe_prefs", Context.MODE_PRIVATE) }
-    val childName = remember { prefs.getString("child_name", "Child") ?: "Child" }
+    var childName by remember { mutableStateOf(prefs.getString("child_name", "Child") ?: "Child") }
+    var isPaired by remember {
+        mutableStateOf(
+            SecurePrefs.getSecret(context, "device_token").isNotBlank() &&
+                (prefs.getString("child_id", "") ?: "").isNotBlank()
+        )
+    }
+    var quickPairingCode by remember { mutableStateOf("") }
+    var isQuickPairingLoading by remember { mutableStateOf(false) }
+    var quickPairingFeedback by remember { mutableStateOf<String?>(null) }
+    var quickPairingSuccess by remember { mutableStateOf(false) }
 
     val currentPInfo = remember {
         try {
@@ -89,7 +107,13 @@ fun ParentDashboardScreen(
                 ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
         )
     }
-    var setupPromptDismissed by remember { mutableStateOf(false) }
+    val hasCoreSetup = hasUsageAccess && hasAccessibilityAccess && hasNotificationPermission && isMonitoringActive
+    var showQuickSetupSheet by remember {
+        mutableStateOf(
+            !hasCoreSetup || !isPaired ||
+                ((!hasOverlayAccess || !hasBatteryUnrestricted) && !prefs.getBoolean("optional_setup_skipped", false))
+        )
+    }
     var batteryLevel by remember { mutableStateOf(85) }
     var screenTimeMs by remember { mutableStateOf(0L) }
     var unlocksCount by remember { mutableStateOf(0) }
@@ -182,12 +206,18 @@ fun ParentDashboardScreen(
                 hasBatteryUnrestricted = MonitorManager.isBatteryOptimizationIgnored(context)
                 hasNotificationPermission = Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
                     ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
+                isPaired = SecurePrefs.getSecret(context, "device_token").isNotBlank() &&
+                    (prefs.getString("child_id", "") ?: "").isNotBlank()
+                childName = prefs.getString("child_name", "Child") ?: "Child"
 
                 val acceptedPrompt = prefs.getBoolean("user_accepted_setup_prompt", false)
-                if ((acceptedPrompt || hasAccessibilityAccess) && hasUsageAccess && !MonitorManager.isConsentGranted(context)) {
+                if ((acceptedPrompt || hasAccessibilityAccess || isPaired) && hasUsageAccess && !MonitorManager.isConsentGranted(context)) {
                     MonitorManager.setConsentGranted(context, true)
                 }
                 isMonitoringActive = MonitorManager.isConsentGranted(context)
+                if (hasUsageAccess && hasAccessibilityAccess && hasOverlayAccess && hasBatteryUnrestricted && hasNotificationPermission && isMonitoringActive && isPaired) {
+                    showQuickSetupSheet = false
+                }
                 coroutineScope.launch {
                     reloadStatsAndSync()
                 }
@@ -203,237 +233,284 @@ fun ParentDashboardScreen(
 
     val totalMins = (screenTimeMs / 60000L).toInt()
     val screenTimeText = if (totalMins >= 60) "${totalMins / 60}h ${totalMins % 60}m" else "${totalMins}m"
-    val missingAnyPermission = !hasUsageAccess || !hasAccessibilityAccess || !hasOverlayAccess || !hasBatteryUnrestricted || !hasNotificationPermission || !isMonitoringActive
+    val missingAnyPermission = !hasUsageAccess || !hasAccessibilityAccess || !hasOverlayAccess || !hasBatteryUnrestricted || !hasNotificationPermission || !isMonitoringActive || !isPaired
+    val completedSetupCount = listOf(
+        hasNotificationPermission,
+        hasUsageAccess,
+        hasAccessibilityAccess,
+        hasOverlayAccess,
+        hasBatteryUnrestricted
+    ).count { it }
 
-    if (!setupPromptDismissed && missingAnyPermission) {
+    fun markSetupConsentIfReady() {
+        prefs.edit().putBoolean("user_accepted_setup_prompt", true).apply()
+        if (hasUsageAccess && !MonitorManager.isConsentGranted(context)) {
+            MonitorManager.setConsentGranted(context, true)
+            isMonitoringActive = true
+        }
+    }
+
+    fun triggerNextSetupStep() {
+        markSetupConsentIfReady()
         when {
-            !hasUsageAccess -> {
-                AlertDialog(
-                    onDismissRequest = { setupPromptDismissed = true },
-                    title = { Text("Enable Usage Access?", fontWeight = FontWeight.Bold, fontSize = 17.sp) },
-                    text = {
-                        Text(
-                            text = "To track daily screen time and enforce app limits (Instagram, YouTube, Facebook), KidSafe needs Android Usage Access.\n\nData stays encrypted for your Parent Dashboard and is never sold or shared.\n\nTap 'Yes, Enable', select KidSafe Activity Monitor, and turn ON Permit usage access.",
-                            fontSize = 13.sp,
-                            lineHeight = 19.sp
-                        )
-                    },
-                    confirmButton = {
-                        Button(
-                            onClick = {
-                                prefs.edit().putBoolean("user_accepted_setup_prompt", true).apply()
-                                context.startActivity(Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS).apply {
-                                    flags = Intent.FLAG_ACTIVITY_NEW_TASK
-                                })
-                            },
-                            colors = ButtonDefaults.buttonColors(containerColor = IndigoPrimary)
-                        ) {
-                            Text("Yes, Enable")
-                        }
-                    },
-                    dismissButton = {
-                        OutlinedButton(onClick = { setupPromptDismissed = true }) {
-                            Text("Later")
-                        }
-                    }
-                )
+            !hasNotificationPermission && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU -> {
+                notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
             }
-            !hasAccessibilityAccess -> {
-                AlertDialog(
-                    onDismissRequest = { setupPromptDismissed = true },
-                    title = { Text("Enable App Lock Service?", fontWeight = FontWeight.Bold, fontSize = 17.sp) },
-                    text = {
-                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Text(
-                                text = "To lock Instagram, YouTube, and Facebook when time runs out or when you tap 'Lock Now' in the Parent Dashboard, please turn ON KidSafe App Blocking.\n\nKidSafe ONLY checks the open app package name — it never reads messages, passwords, or keystrokes.\n\nTap 'Yes, Enable Lock' -> Installed / Downloaded Apps -> KidSafe Activity Monitor -> Turn ON.",
-                                fontSize = 13.sp,
-                                lineHeight = 19.sp
-                            )
-                            Text(
-                                text = "Toggle grayed out ('Restricted setting')? Open App Info below -> tap top-right menu (⋮) -> Allow restricted settings.",
-                                fontSize = 12.sp,
-                                color = WarningAmber,
-                                fontWeight = FontWeight.Medium
-                            )
-                            TextButton(
-                                onClick = {
-                                    context.startActivity(
-                                        Intent(
-                                            Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
-                                            Uri.parse("package:${context.packageName}")
-                                        ).apply { flags = Intent.FLAG_ACTIVITY_NEW_TASK }
-                                    )
-                                },
-                                contentPadding = PaddingValues(0.dp)
+            !hasUsageAccess -> MonitorManager.openUsageAccessSettings(context)
+            !hasAccessibilityAccess -> MonitorManager.openAccessibilitySettings(context)
+            !hasOverlayAccess -> MonitorManager.openOverlaySettings(context)
+            !hasBatteryUnrestricted -> MonitorManager.openBatteryUnrestrictedSettings(context)
+            else -> {
+                if (hasUsageAccess && !MonitorManager.isConsentGranted(context)) {
+                    MonitorManager.setConsentGranted(context, true)
+                    isMonitoringActive = true
+                }
+                showQuickSetupSheet = false
+            }
+        }
+    }
+
+    val nextStepLabel = when {
+        !hasNotificationPermission -> "1. Allow Notifications (1-Tap) →"
+        !hasUsageAccess -> "2. Enable Usage Access →"
+        !hasAccessibilityAccess -> "3. Enable App Lock →"
+        !hasOverlayAccess -> "4. Allow Lock Pop-up →"
+        !hasBatteryUnrestricted -> "5. Set Battery Unrestricted →"
+        else -> "Finish & Activate Protection ✓"
+    }
+
+    if (showQuickSetupSheet && missingAnyPermission) {
+        Dialog(
+            onDismissRequest = {
+                if (hasUsageAccess && hasAccessibilityAccess && hasNotificationPermission) {
+                    prefs.edit().putBoolean("optional_setup_skipped", true).apply()
+                }
+                showQuickSetupSheet = false
+            },
+            properties = DialogProperties(usePlatformDefaultWidth = false)
+        ) {
+            Card(
+                modifier = Modifier
+                    .fillMaxWidth(0.94f)
+                    .heightIn(max = 680.dp),
+                shape = RoundedCornerShape(24.dp),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                elevation = CardDefaults.cardElevation(8.dp)
+            ) {
+                Column(
+                    modifier = Modifier
+                        .padding(18.dp)
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    // Header with live step counter
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            Box(
+                                modifier = Modifier
+                                    .size(38.dp)
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(IndigoPrimary.copy(alpha = 0.14f)),
+                                contentAlignment = Alignment.Center
                             ) {
-                                Text("If Grayed Out: Open App Info", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = IndigoPrimary)
+                                Icon(Icons.Default.Shield, contentDescription = null, tint = IndigoPrimary, modifier = Modifier.size(22.dp))
+                            }
+                            Column {
+                                Text("Quick KidSafe Setup", fontWeight = FontWeight.ExtraBold, fontSize = 17.sp)
+                                Text("All permissions in one place", fontSize = 11.sp, color = MutedText)
                             }
                         }
-                    },
-                    confirmButton = {
-                        Button(
-                            onClick = {
-                                prefs.edit().putBoolean("user_accepted_setup_prompt", true).apply()
-                                if (hasUsageAccess && !MonitorManager.isConsentGranted(context)) {
-                                    MonitorManager.setConsentGranted(context, true)
-                                    isMonitoringActive = true
-                                }
-                                context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS).apply {
-                                    flags = Intent.FLAG_ACTIVITY_NEW_TASK
-                                })
-                            },
-                            colors = ButtonDefaults.buttonColors(containerColor = IndigoPrimary)
+                        Surface(
+                            color = if (completedSetupCount == 5) SuccessGreen.copy(alpha = 0.16f) else IndigoPrimary.copy(alpha = 0.12f),
+                            shape = RoundedCornerShape(12.dp)
                         ) {
-                            Text("Yes, Enable Lock")
-                        }
-                    },
-                    dismissButton = {
-                        OutlinedButton(onClick = { setupPromptDismissed = true }) {
-                            Text("Later")
-                        }
-                    }
-                )
-            }
-            !hasOverlayAccess -> {
-                AlertDialog(
-                    onDismissRequest = { setupPromptDismissed = true },
-                    title = { Text("Allow Lock Screen Overlay?", fontWeight = FontWeight.Bold, fontSize = 17.sp) },
-                    text = {
-                        Text(
-                            text = "Please allow 'Display over other apps' so the KidSafe Lock Screen opens reliably over blocked apps on all phones (Xiaomi, Realme, Vivo, Samsung).\n\nTap 'Yes, Allow Overlay' and turn it ON for KidSafe.",
-                            fontSize = 13.sp,
-                            lineHeight = 19.sp
-                        )
-                    },
-                    confirmButton = {
-                        Button(
-                            onClick = {
-                                try {
-                                    context.startActivity(
-                                        Intent(
-                                            Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
-                                            Uri.parse("package:${context.packageName}")
-                                        ).apply { flags = Intent.FLAG_ACTIVITY_NEW_TASK }
-                                    )
-                                } catch (_: Exception) {
-                                    context.startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION).apply {
-                                        flags = Intent.FLAG_ACTIVITY_NEW_TASK
-                                    })
-                                }
-                            },
-                            colors = ButtonDefaults.buttonColors(containerColor = IndigoPrimary)
-                        ) {
-                            Text("Yes, Allow Overlay")
-                        }
-                    },
-                    dismissButton = {
-                        OutlinedButton(onClick = { setupPromptDismissed = true }) {
-                            Text("Later")
-                        }
-                    }
-                )
-            }
-            !hasBatteryUnrestricted -> {
-                AlertDialog(
-                    onDismissRequest = { setupPromptDismissed = true },
-                    title = { Text("Keep Protection Always On?", fontWeight = FontWeight.Bold, fontSize = 17.sp) },
-                    text = {
-                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                             Text(
-                                text = "Without 'Battery: Unrestricted', your phone kills KidSafe when you close the app — which turns OFF App Lock (Accessibility) automatically and stops background Parent sync.\n\nTap 'Yes, Set Unrestricted' -> Battery (or Battery Saver) -> choose 'Unrestricted' / 'No restrictions'.",
-                                fontSize = 13.sp,
-                                lineHeight = 19.sp
+                                text = "$completedSetupCount / 5 Ready",
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = if (completedSetupCount == 5) SuccessGreen else IndigoPrimary
                             )
-                            TextButton(
-                                onClick = { MonitorManager.openBatteryOptimizationList(context) },
-                                contentPadding = PaddingValues(0.dp)
+                        }
+                    }
+
+                    LinearProgressIndicator(
+                        progress = { completedSetupCount / 5f },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(6.dp)
+                            .clip(RoundedCornerShape(3.dp)),
+                        color = if (completedSetupCount == 5) SuccessGreen else IndigoPrimary,
+                        trackColor = IndigoPrimary.copy(alpha = 0.12f)
+                    )
+
+                    // Inline Pairing Strip (only shown interactively when not paired)
+                    if (isPaired) {
+                        Surface(
+                            color = SuccessGreen.copy(alpha = 0.12f),
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
-                                Text("Open Battery Optimization List", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = IndigoPrimary)
+                                Icon(Icons.Default.CheckCircle, contentDescription = null, tint = SuccessGreen, modifier = Modifier.size(16.dp))
+                                Text("Linked to Parent Profile: $childName", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = SuccessGreen)
                             }
-                            if (MonitorManager.hasOemAutostartSetting(context)) {
-                                TextButton(
-                                    onClick = { MonitorManager.openOemAutostartSettings(context) },
-                                    contentPadding = PaddingValues(0.dp)
-                                ) {
-                                    Text("Enable Autostart (Recommended for Xiaomi/Realme/Vivo)", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = WarningAmber)
+                        }
+                    } else {
+                        Surface(
+                            color = MaterialTheme.colorScheme.background,
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Text("Link Phone (6-Digit Code from Web Dashboard)", fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                                    OutlinedTextField(
+                                        value = quickPairingCode,
+                                        onValueChange = { if (it.length <= 6) quickPairingCode = it },
+                                        placeholder = { Text("123456", fontSize = 13.sp) },
+                                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                        singleLine = true,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    Button(
+                                        onClick = {
+                                            isQuickPairingLoading = true
+                                            quickPairingFeedback = null
+                                            val rawUrl = prefs.getString("server_url", "https://kidsafe.railplus.in") ?: "https://kidsafe.railplus.in"
+                                            coroutineScope.launch {
+                                                val (ok, msg) = MonitorManager.claimPairingCode(context, rawUrl, quickPairingCode)
+                                                quickPairingSuccess = ok
+                                                quickPairingFeedback = msg
+                                                isQuickPairingLoading = false
+                                                if (ok) {
+                                                    isPaired = true
+                                                    childName = prefs.getString("child_name", "Child") ?: "Child"
+                                                }
+                                            }
+                                        },
+                                        enabled = !isQuickPairingLoading && quickPairingCode.trim().length >= 4,
+                                        colors = ButtonDefaults.buttonColors(containerColor = IndigoPrimary),
+                                        shape = RoundedCornerShape(12.dp)
+                                    ) {
+                                        Text(if (isQuickPairingLoading) "..." else "Link", fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                                    }
+                                }
+                                if (quickPairingFeedback != null) {
+                                    Text(
+                                        text = quickPairingFeedback!!,
+                                        fontSize = 11.sp,
+                                        color = if (quickPairingSuccess) SuccessGreen else DangerRed,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
                                 }
                             }
                         }
-                    },
-                    confirmButton = {
-                        Button(
-                            onClick = { MonitorManager.openBatteryUnrestrictedSettings(context) },
-                            colors = ButtonDefaults.buttonColors(containerColor = IndigoPrimary)
-                        ) {
-                            Text("Yes, Set Unrestricted")
-                        }
-                    },
-                    dismissButton = {
-                        OutlinedButton(onClick = { setupPromptDismissed = true }) {
-                            Text("Later")
-                        }
                     }
-                )
-            }
-            !hasNotificationPermission -> {
-                AlertDialog(
-                    onDismissRequest = { setupPromptDismissed = true },
-                    title = { Text("Allow Background Notification?", fontWeight = FontWeight.Bold, fontSize = 17.sp) },
-                    text = {
-                        Text(
-                            text = "Allow notifications so KidSafe stays active in the background and receives instant Lock & Refresh commands from your Parent Dashboard.",
-                            fontSize = 13.sp,
-                            lineHeight = 19.sp
-                        )
-                    },
-                    confirmButton = {
-                        Button(
-                            onClick = {
+
+                    // Unified 5-row permission checklist
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        PermissionSetupRow(
+                            title = "1. Notifications",
+                            subtitle = "1-tap allow for instant Parent sync alerts",
+                            isGranted = hasNotificationPermission,
+                            isHighlighted = !hasNotificationPermission,
+                            buttonText = "Allow",
+                            onAction = {
+                                markSetupConsentIfReady()
                                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                                     notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
                                 }
-                            },
-                            colors = ButtonDefaults.buttonColors(containerColor = IndigoPrimary)
-                        ) {
-                            Text("Yes, Allow")
-                        }
-                    },
-                    dismissButton = {
-                        OutlinedButton(onClick = { setupPromptDismissed = true }) {
-                            Text("Later")
-                        }
-                    }
-                )
-            }
-            !isMonitoringActive -> {
-                AlertDialog(
-                    onDismissRequest = { setupPromptDismissed = true },
-                    title = { Text("Activate KidSafe Protection?", fontWeight = FontWeight.Bold, fontSize = 17.sp) },
-                    text = {
-                        Text(
-                            text = "All required permissions are granted. Tap 'Yes, Activate' to start background syncing and app limit enforcement now.",
-                            fontSize = 13.sp,
-                            lineHeight = 19.sp
+                            }
                         )
-                    },
-                    confirmButton = {
-                        Button(
-                            onClick = {
-                                prefs.edit().putBoolean("user_accepted_setup_prompt", true).apply()
-                                MonitorManager.setConsentGranted(context, true)
-                                isMonitoringActive = true
-                            },
-                            colors = ButtonDefaults.buttonColors(containerColor = SuccessGreen)
-                        ) {
-                            Text("Yes, Activate")
-                        }
-                    },
-                    dismissButton = {
-                        OutlinedButton(onClick = { setupPromptDismissed = true }) {
-                            Text("Later")
-                        }
+
+                        PermissionSetupRow(
+                            title = "2. Screen Time (Usage Access)",
+                            subtitle = "Encrypted daily usage & app limit tracking",
+                            isGranted = hasUsageAccess,
+                            isHighlighted = hasNotificationPermission && !hasUsageAccess,
+                            buttonText = "Enable",
+                            onAction = {
+                                markSetupConsentIfReady()
+                                MonitorManager.openUsageAccessSettings(context)
+                            }
+                        )
+
+                        PermissionSetupRow(
+                            title = "3. App Lock (Accessibility)",
+                            subtitle = "Only checks active app name to block locked apps",
+                            isGranted = hasAccessibilityAccess,
+                            isHighlighted = hasNotificationPermission && hasUsageAccess && !hasAccessibilityAccess,
+                            buttonText = "Enable",
+                            extraLinkText = if (!hasAccessibilityAccess) "Grayed out? Open App Info (Allow Restricted)" else null,
+                            onExtraLink = { MonitorManager.openBatteryUnrestrictedSettings(context) },
+                            onAction = {
+                                markSetupConsentIfReady()
+                                MonitorManager.openAccessibilitySettings(context)
+                            }
+                        )
+
+                        PermissionSetupRow(
+                            title = "4. Lock Screen Pop-up (Overlay)",
+                            subtitle = "Shows lock screen smoothly over blocked apps",
+                            isGranted = hasOverlayAccess,
+                            isHighlighted = hasNotificationPermission && hasUsageAccess && hasAccessibilityAccess && !hasOverlayAccess,
+                            buttonText = "Allow",
+                            onAction = {
+                                markSetupConsentIfReady()
+                                MonitorManager.openOverlaySettings(context)
+                            }
+                        )
+
+                        PermissionSetupRow(
+                            title = "5. Keep Always On (Battery)",
+                            subtitle = "Prevents phone from turning off App Lock & sync",
+                            isGranted = hasBatteryUnrestricted,
+                            isHighlighted = hasNotificationPermission && hasUsageAccess && hasAccessibilityAccess && hasOverlayAccess && !hasBatteryUnrestricted,
+                            buttonText = "Set",
+                            extraLinkText = if (!hasBatteryUnrestricted && MonitorManager.hasOemAutostartSetting(context)) "Also Enable Autostart (Xiaomi/Realme/Vivo)" else null,
+                            onExtraLink = { MonitorManager.openOemAutostartSettings(context) },
+                            onAction = {
+                                markSetupConsentIfReady()
+                                MonitorManager.openBatteryUnrestrictedSettings(context)
+                            }
+                        )
                     }
-                )
+
+                    // One-Tap Next Step Primary Button
+                    Button(
+                        onClick = { triggerNextSetupStep() },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(48.dp),
+                        shape = RoundedCornerShape(14.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = if (completedSetupCount == 5) SuccessGreen else IndigoPrimary
+                        )
+                    ) {
+                        Text(nextStepLabel, fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                    }
+
+                    TextButton(
+                        onClick = {
+                            if (hasUsageAccess && hasAccessibilityAccess && hasNotificationPermission) {
+                                prefs.edit().putBoolean("optional_setup_skipped", true).apply()
+                            }
+                            showQuickSetupSheet = false
+                        },
+                        modifier = Modifier.align(Alignment.CenterHorizontally)
+                    ) {
+                        Text("Minimize (Finish Later)", fontSize = 12.sp, color = MutedText)
+                    }
+                }
             }
         }
     }
@@ -618,29 +695,29 @@ fun ParentDashboardScreen(
                         ) {
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
-                                    text = "Permissions Needed for App Lock",
+                                    text = "Quick Setup ($completedSetupCount/5 Ready)",
                                     fontWeight = FontWeight.Bold,
                                     fontSize = 14.sp,
                                     color = MaterialTheme.colorScheme.onBackground
                                 )
                                 Text(
                                     text = buildString {
-                                        append("Usage: ${if (hasUsageAccess) "OK" else "Missing"}")
+                                        append("Usage: ${if (hasUsageAccess) "OK" else "Off"}")
                                         append(" • Lock: ${if (hasAccessibilityAccess) "OK" else "Off"}")
-                                        append(" • Overlay: ${if (hasOverlayAccess) "OK" else "Off"}")
-                                        append(" • Battery: ${if (hasBatteryUnrestricted) "Unrestricted" else "Restricted"}")
+                                        append(" • Battery: ${if (hasBatteryUnrestricted) "OK" else "Optimize"}")
+                                        if (!isPaired) append(" • Not Paired")
                                     },
                                     fontSize = 11.sp,
                                     color = MutedText
                                 )
                             }
                             Button(
-                                onClick = { setupPromptDismissed = false },
+                                onClick = { showQuickSetupSheet = true },
                                 colors = ButtonDefaults.buttonColors(containerColor = IndigoPrimary),
                                 shape = RoundedCornerShape(10.dp),
                                 contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp)
                             ) {
-                                Text("Enable Now", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                                Text("Finish Setup", fontSize = 12.sp, fontWeight = FontWeight.Bold)
                             }
                         }
                     }
@@ -860,6 +937,83 @@ fun ParentDashboardScreen(
                 Icon(imageVector = Icons.Default.Timeline, contentDescription = null)
                 Spacer(modifier = Modifier.width(8.dp))
                 Text("View Real-Time Activity Timeline")
+            }
+        }
+    }
+}
+
+@Composable
+private fun PermissionSetupRow(
+    title: String,
+    subtitle: String,
+    isGranted: Boolean,
+    isHighlighted: Boolean,
+    buttonText: String,
+    extraLinkText: String? = null,
+    onExtraLink: (() -> Unit)? = null,
+    onAction: () -> Unit
+) {
+    val borderColor = when {
+        isGranted -> SuccessGreen.copy(alpha = 0.35f)
+        isHighlighted -> IndigoPrimary.copy(alpha = 0.7f)
+        else -> MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f)
+    }
+    val bgColor = when {
+        isGranted -> SuccessGreen.copy(alpha = 0.08f)
+        isHighlighted -> IndigoPrimary.copy(alpha = 0.06f)
+        else -> MaterialTheme.colorScheme.background
+    }
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(14.dp))
+            .background(bgColor)
+            .border(1.dp, borderColor, RoundedCornerShape(14.dp))
+            .padding(horizontal = 12.dp, vertical = 10.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                Text(text = title, fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                Text(text = subtitle, fontSize = 11.sp, color = MutedText, lineHeight = 14.sp)
+            }
+            if (isGranted) {
+                Surface(
+                    color = SuccessGreen.copy(alpha = 0.16f),
+                    shape = RoundedCornerShape(10.dp)
+                ) {
+                    Text(
+                        text = "✓ Ready",
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = SuccessGreen
+                    )
+                }
+            } else {
+                Button(
+                    onClick = onAction,
+                    shape = RoundedCornerShape(10.dp),
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = if (isHighlighted) IndigoPrimary else MutedText
+                    )
+                ) {
+                    Text(buttonText, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                }
+            }
+        }
+        if (extraLinkText != null && onExtraLink != null) {
+            TextButton(
+                onClick = onExtraLink,
+                contentPadding = PaddingValues(0.dp),
+                modifier = Modifier.height(26.dp)
+            ) {
+                Text(extraLinkText, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = WarningAmber)
             }
         }
     }
