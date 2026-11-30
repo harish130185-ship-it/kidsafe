@@ -1016,6 +1016,26 @@ async function revokeDevice(deviceId) {
   return device;
 }
 
+async function revokeDevicesForChild(childId) {
+  if (!childId) return;
+  if (isPgActive()) {
+    await getPgPool().query(
+      'UPDATE devices SET is_revoked = TRUE, is_online = FALSE WHERE child_id = $1 AND is_revoked = FALSE',
+      [childId]
+    );
+    return;
+  }
+  let changed = false;
+  memDb.devices.forEach(d => {
+    if (d.childId === childId && !d.isRevoked) {
+      d.isRevoked = true;
+      d.isOnline = false;
+      changed = true;
+    }
+  });
+  if (changed) await saveFallbackDb();
+}
+
 // --- PAIRING SESSIONS ---
 async function invalidatePendingPairingForChild(childId) {
   if (isPgActive()) {
@@ -1616,6 +1636,7 @@ module.exports = {
   findDeviceByToken,
   upsertDevice,
   revokeDevice,
+  revokeDevicesForChild,
   invalidatePendingPairingForChild,
   createPairingSession,
   findPendingPairingByCleanCode,

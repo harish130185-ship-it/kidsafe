@@ -411,11 +411,11 @@ async function requestHandler(req, res) {
     if (req.method === 'GET' && (pathname === '/api/app-version' || pathname === '/api/version')) {
       const versionInfo = {
         ok: true,
-        versionName: process.env.LATEST_APP_VERSION || '1.0.14',
-        versionCode: parseInt(process.env.LATEST_VERSION_CODE || '15', 10),
+        versionName: process.env.LATEST_APP_VERSION || '1.0.15',
+        versionCode: parseInt(process.env.LATEST_VERSION_CODE || '16', 10),
         downloadUrl: '/download/apk',
-        releaseNotes: 'KidSafe Monitor update opening App Battery Usage and High Background Power settings directly on Vivo/iQOO & Android 14',
-        publishedAt: '2026-11-30T16:50:00Z'
+        releaseNotes: 'KidSafe Monitor update adding 1-click Reconnect existing child device flow across Web & Android',
+        publishedAt: '2026-11-30T17:15:00Z'
       };
       return respond(res, 200, versionInfo);
     }
@@ -897,6 +897,9 @@ async function requestHandler(req, res) {
       const deviceId = `dev-${Date.now()}`;
       const parsedBattery = Number(body.batteryLevel);
       const initialBattery = (!isNaN(parsedBattery) && parsedBattery > 0 && parsedBattery <= 100) ? parsedBattery : null;
+
+      // Replace prior active devices for this child so reconnect never leaves duplicate device cards
+      await dbStore.revokeDevicesForChild(session.childId);
 
       const newDevice = await dbStore.upsertDevice({
         id: deviceId,

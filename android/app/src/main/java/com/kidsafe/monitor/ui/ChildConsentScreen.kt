@@ -419,16 +419,24 @@ fun ChildConsentScreen(
                     )
                     Spacer(modifier = Modifier.width(8.dp))
                     Text(
-                        text = "Pair with Parent Access Key",
+                        text = if (deviceToken.isNotBlank()) "Reconnect or Switch Child Profile" else "Pair with Parent Access Key",
                         fontWeight = FontWeight.Bold,
                         fontSize = 15.sp
                     )
                 }
                 Spacer(modifier = Modifier.height(6.dp))
                 Text(
-                    text = "Enter the 6-character code (e.g. KS-7921) generated on your parent dashboard:",
+                    text = if (deviceToken.isNotBlank()) {
+                        if (MonitorManager.isDeviceRevoked(context)) {
+                            "Previous link was revoked. Generate a Reconnect Code for this child on the web dashboard and enter it below:"
+                        } else {
+                            "Currently linked to $pairedChildName. Enter a new code (e.g. KS-7921) anytime to reconnect or switch profile:"
+                        }
+                    } else {
+                        "Enter the pairing code (e.g. KS-7921) generated on your parent dashboard:"
+                    },
                     fontSize = 12.sp,
-                    color = MutedText
+                    color = if (MonitorManager.isDeviceRevoked(context)) DangerRed else MutedText
                 )
                 Spacer(modifier = Modifier.height(10.dp))
 
@@ -487,7 +495,7 @@ fun ChildConsentScreen(
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Text(
-                        text = if (isPairingLoading) "Verifying with Parent Server..." else "Connect & Authorize Device",
+                        text = if (isPairingLoading) "Verifying with Parent Server..." else if (deviceToken.isNotBlank()) "Reconnect / Update Device Link" else "Connect & Authorize Device",
                         fontWeight = FontWeight.Bold
                     )
                 }

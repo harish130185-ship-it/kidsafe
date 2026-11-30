@@ -146,7 +146,7 @@ fun ParentPortalScreen(
                         settings.useWideViewPort = true
                         settings.loadWithOverviewMode = true
                         settings.cacheMode = WebSettings.LOAD_DEFAULT
-                        settings.userAgentString = "${settings.userAgentString} KidSafeAndroidApp/1.0.14"
+                        settings.userAgentString = "${settings.userAgentString} KidSafeAndroidApp/1.0.15"
 
                         addJavascriptInterface(AndroidBridge(onExitKidMode), "AndroidBridge")
 

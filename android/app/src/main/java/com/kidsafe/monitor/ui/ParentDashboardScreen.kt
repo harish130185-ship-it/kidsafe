@@ -69,12 +69,8 @@ fun ParentDashboardScreen(
     val coroutineScope = rememberCoroutineScope()
     val prefs = remember { context.getSharedPreferences("kidsafe_prefs", Context.MODE_PRIVATE) }
     var childName by remember { mutableStateOf(prefs.getString("child_name", "Child") ?: "Child") }
-    var isPaired by remember {
-        mutableStateOf(
-            SecurePrefs.getSecret(context, "device_token").isNotBlank() &&
-                (prefs.getString("child_id", "") ?: "").isNotBlank()
-        )
-    }
+    var isPaired by remember { mutableStateOf(MonitorManager.isDeviceConnected(context)) }
+    var isDeviceRevoked by remember { mutableStateOf(MonitorManager.isDeviceRevoked(context)) }
     var quickPairingCode by remember { mutableStateOf("") }
     var isQuickPairingLoading by remember { mutableStateOf(false) }
     var quickPairingFeedback by remember { mutableStateOf<String?>(null) }
@@ -207,8 +203,8 @@ fun ParentDashboardScreen(
                 hasBatteryUnrestricted = MonitorManager.isBatteryStepSatisfied(context)
                 hasNotificationPermission = Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
                     ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
-                isPaired = SecurePrefs.getSecret(context, "device_token").isNotBlank() &&
-                    (prefs.getString("child_id", "") ?: "").isNotBlank()
+                isPaired = MonitorManager.isDeviceConnected(context)
+                isDeviceRevoked = MonitorManager.isDeviceRevoked(context)
                 childName = prefs.getString("child_name", "Child") ?: "Child"
 
                 val acceptedPrompt = prefs.getBoolean("user_accepted_setup_prompt", false)
@@ -221,6 +217,8 @@ fun ParentDashboardScreen(
                 }
                 coroutineScope.launch {
                     reloadStatsAndSync()
+                    isPaired = MonitorManager.isDeviceConnected(context)
+                    isDeviceRevoked = MonitorManager.isDeviceRevoked(context)
                 }
             }
         }
@@ -387,13 +385,28 @@ fun ParentDashboardScreen(
                             modifier = Modifier.fillMaxWidth()
                         ) {
                             Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                Text("Link Phone (6-Digit Code from Web Dashboard)", fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                                Text(
+                                    text = if (isDeviceRevoked) {
+                                        "Reconnect Phone (Enter Code from Web Dashboard)"
+                                    } else {
+                                        "Link Phone (Enter Code e.g. KS-1234 from Web)"
+                                    },
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 12.sp
+                                )
+                                if (isDeviceRevoked) {
+                                    Text(
+                                        text = "Previous device link was revoked/replaced. Generate a Reconnect Code on the Parent Web Dashboard and enter it below.",
+                                        fontSize = 11.sp,
+                                        color = DangerRed
+                                    )
+                                }
                                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                                     OutlinedTextField(
                                         value = quickPairingCode,
-                                        onValueChange = { if (it.length <= 6) quickPairingCode = it },
-                                        placeholder = { Text("123456", fontSize = 13.sp) },
-                                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                        onValueChange = { if (it.length <= 12) quickPairingCode = it.uppercase() },
+                                        placeholder = { Text("KS-1234", fontSize = 13.sp) },
+                                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Ascii),
                                         singleLine = true,
                                         modifier = Modifier.weight(1f)
                                     )
@@ -409,6 +422,7 @@ fun ParentDashboardScreen(
                                                 isQuickPairingLoading = false
                                                 if (ok) {
                                                     isPaired = true
+                                                    isDeviceRevoked = false
                                                     childName = prefs.getString("child_name", "Child") ?: "Child"
                                                 }
                                             }
@@ -417,7 +431,11 @@ fun ParentDashboardScreen(
                                         colors = ButtonDefaults.buttonColors(containerColor = IndigoPrimary),
                                         shape = RoundedCornerShape(12.dp)
                                     ) {
-                                        Text(if (isQuickPairingLoading) "..." else "Link", fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                                        Text(
+                                            text = if (isQuickPairingLoading) "..." else if (isDeviceRevoked) "Reconnect" else "Link",
+                                            fontWeight = FontWeight.Bold,
+                                            fontSize = 12.sp
+                                        )
                                     }
                                 }
                                 if (quickPairingFeedback != null) {

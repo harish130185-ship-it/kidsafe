@@ -60,6 +60,25 @@ object MonitorManager {
     @Volatile
     internal var lastLimitsSyncAt: Long = 0L
 
+    fun isDeviceRevoked(context: Context): Boolean {
+        return context.getSharedPreferences("kidsafe_prefs", Context.MODE_PRIVATE)
+            .getBoolean("device_revoked", false)
+    }
+
+    fun isDeviceConnected(context: Context): Boolean {
+        val prefs = context.getSharedPreferences("kidsafe_prefs", Context.MODE_PRIVATE)
+        val token = SecurePrefs.getSecret(context, "device_token").trim()
+        val childId = prefs.getString("child_id", "")?.trim() ?: ""
+        return token.isNotBlank() && childId.isNotBlank() && !prefs.getBoolean("device_revoked", false)
+    }
+
+    private fun setDeviceRevoked(context: Context, revoked: Boolean) {
+        context.getSharedPreferences("kidsafe_prefs", Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean("device_revoked", revoked)
+            .apply()
+    }
+
     fun isBatteryOptimizationIgnored(context: Context): Boolean {
         return try {
             val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return true
@@ -184,6 +203,7 @@ object MonitorManager {
                     .putString("server_url", cleanUrl)
                     .putString("child_id", cId)
                     .putString("child_name", cName)
+                    .putBoolean("device_revoked", false)
                     .apply()
                 SecurePrefs.putSecret(context, "device_token", token)
                 syncNow(context)
@@ -460,7 +480,15 @@ object MonitorManager {
                 }
 
                 val resp = ApiClient.create(serverUrl).pingDevice("Bearer $deviceToken")
-                resp.isSuccessful && (resp.body()?.shouldSyncNow == true)
+                if (resp.code() == 401) {
+                    setDeviceRevoked(context, true)
+                    return@withContext false
+                }
+                if (resp.isSuccessful) {
+                    setDeviceRevoked(context, false)
+                    return@withContext resp.body()?.shouldSyncNow == true
+                }
+                false
             } catch (_: Exception) {
                 false
             }
@@ -479,7 +507,12 @@ object MonitorManager {
             }
 
             val limitsRes = ApiClient.create(serverUrl).fetchLimits("Bearer $deviceToken", childId)
+            if (limitsRes.code() == 401) {
+                setDeviceRevoked(context, true)
+                return@withContext false
+            }
             if (limitsRes.isSuccessful && limitsRes.body() != null) {
+                setDeviceRevoked(context, false)
                 val limitsEntities = limitsRes.body()!!.limits.map {
                     com.kidsafe.monitor.data.local.AppLimitEntity(
                         packageName = it.packageName,
@@ -629,12 +662,14 @@ object MonitorManager {
 
                 val response = api.uploadReport("Bearer $deviceToken", request)
                 if (response.code() == 401 || response.code() == 404) {
+                    if (response.code() == 401) setDeviceRevoked(context, true)
                     return@withContext SyncOutcome.PERMANENT_FAILURE
                 }
                 if (!response.isSuccessful) {
                     return@withContext SyncOutcome.RETRY
                 }
 
+                setDeviceRevoked(context, false)
                 lastSyncSuccessAt = System.currentTimeMillis()
 
                 // Fetch updated limits from backend

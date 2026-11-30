@@ -670,6 +670,7 @@ function renderDashboard(data) {
     $('metricLimitSub').textContent = 'Pair a device to begin';
     $('metricSyncStatus').textContent = 'Unpaired';
     $('metricSyncSub').textContent = 'Click "Add Child Device"';
+    if ($('quickPairBtnText')) $('quickPairBtnText').textContent = 'Pair Device';
 
     render7DayChart([], 120);
     renderCategoryBreakdown({});
@@ -683,6 +684,7 @@ function renderDashboard(data) {
 
   state.currentChildId = child.id;
   state.currentChildName = child.name;
+  if ($('quickPairBtnText')) $('quickPairBtnText').textContent = '🔄 Reconnect Device';
 
   // Header & Profile Info
   renderChildSwitcher(state.children, child.id);
@@ -1303,23 +1305,34 @@ async function loadDevices() {
   } catch {}
 }
 
+function escAttr(str) {
+  return String(str || '').replace(/&/g, '&amp;').replace(/'/g, '&#39;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+}
+
 function renderDevicesGrid(devices) {
   const container = $('deviceGridContainer');
   container.innerHTML = '';
-  if (!devices || devices.length === 0) {
+  const activeDevices = devices || [];
+  const pairedChildIds = new Set(activeDevices.map(d => d.childId));
+  const unpairedChildren = (state.children || []).filter(c => !pairedChildIds.has(c.id));
+
+  if (activeDevices.length === 0 && unpairedChildren.length === 0) {
     container.innerHTML = '<div style="color: var(--text-muted); padding: 20px;">No child devices paired yet. Click "Pair New Device" above to connect your first device.</div>';
     return;
   }
 
-  devices.forEach(dev => {
+  activeDevices.forEach(dev => {
+    const safeName = escAttr(dev.childName || 'Child');
+    const safeChildId = escAttr(dev.childId);
+    const safeDevId = escAttr(dev.id);
     const card = document.createElement('div');
     card.className = 'device-card';
     card.innerHTML = `
       <div>
         <div class="device-card-header">
           <div>
-            <div class="device-card-title">${dev.childName}'s Android Phone</div>
-            <div style="font-size: 12px; color: var(--text-muted);">${dev.deviceModel || 'SM-X200'} • Android ${dev.androidVersion || '13'}</div>
+            <div class="device-card-title">${safeName}'s Android Phone</div>
+            <div style="font-size: 12px; color: var(--text-muted);">${escAttr(dev.deviceModel || 'Android Phone')} • Android ${escAttr(dev.androidVersion || '14')}</div>
           </div>
           <span class="status-pill ok">● Paired</span>
         </div>
@@ -1334,16 +1347,46 @@ function renderDevicesGrid(devices) {
           <span class="perm-chip ok">✓ Parental Consent</span>
         </div>
       </div>
-      <div style="display: flex; justify-content: space-between; align-items: center; margin-top: 14px; border-top: 1px solid var(--card-border); padding-top: 12px; gap: 8px;">
-        <span style="font-size: 11px; color: var(--text-muted);">Token: ••••${dev.tokenLast6 || (dev.deviceToken ? dev.deviceToken.slice(-6) : 'sec789')}</span>
-        <div style="display: flex; gap: 8px;">
-          <button class="btn btn-secondary" style="font-size: 11px; padding: 5px 10px;" onclick="revokeDevice('${dev.id}', '${dev.childName}')">
+      <div style="display: flex; justify-content: space-between; align-items: center; margin-top: 14px; border-top: 1px solid var(--card-border); padding-top: 12px; gap: 8px; flex-wrap: wrap;">
+        <span style="font-size: 11px; color: var(--text-muted);">Token: ••••${escAttr(dev.tokenLast6 || (dev.deviceToken ? dev.deviceToken.slice(-6) : 'sec789'))}</span>
+        <div style="display: flex; gap: 8px; flex-wrap: wrap;">
+          <button class="btn btn-primary" style="font-size: 11px; padding: 5px 10px;" onclick="reconnectChild('${safeChildId}', '${safeName}')">
+            🔄 Reconnect
+          </button>
+          <button class="btn btn-secondary" style="font-size: 11px; padding: 5px 10px;" onclick="revokeDevice('${safeDevId}', '${safeName}')">
             Revoke Sync
           </button>
-          <button class="btn btn-secondary" style="color: var(--danger); border-color: rgba(239, 68, 68, 0.3); font-size: 11px; padding: 5px 10px;" onclick="deleteChildProfile('${dev.childId}', '${dev.childName}')">
+          <button class="btn btn-secondary" style="color: var(--danger); border-color: rgba(239, 68, 68, 0.3); font-size: 11px; padding: 5px 10px;" onclick="deleteChildProfile('${safeChildId}', '${safeName}')">
             Delete Profile
           </button>
         </div>
+      </div>
+    `;
+    container.appendChild(card);
+  });
+
+  unpairedChildren.forEach(c => {
+    const safeName = escAttr(c.name || 'Child');
+    const safeChildId = escAttr(c.id);
+    const card = document.createElement('div');
+    card.className = 'device-card';
+    card.innerHTML = `
+      <div>
+        <div class="device-card-header">
+          <div>
+            <div class="device-card-title">${safeName}'s Profile</div>
+            <div style="font-size: 12px; color: var(--text-muted);">Phone disconnected, reset, or awaiting first pairing</div>
+          </div>
+          <span class="status-pill danger">● Disconnected</span>
+        </div>
+      </div>
+      <div style="display: flex; justify-content: flex-end; align-items: center; margin-top: 14px; border-top: 1px solid var(--card-border); padding-top: 12px; gap: 8px;">
+        <button class="btn btn-primary" style="font-size: 12px; padding: 6px 14px;" onclick="reconnectChild('${safeChildId}', '${safeName}')">
+          🔄 Connect / Reconnect Phone
+        </button>
+        <button class="btn btn-secondary" style="color: var(--danger); border-color: rgba(239, 68, 68, 0.3); font-size: 11px; padding: 5px 10px;" onclick="deleteChildProfile('${safeChildId}', '${safeName}')">
+          Delete Profile
+        </button>
       </div>
     `;
     container.appendChild(card);
@@ -1354,8 +1397,11 @@ window.revokeDevice = async function(deviceId, name) {
   if (!confirm(`Are you sure you want to revoke access for ${name}'s device? Activity sync will stop immediately.`)) return;
   try {
     await api(`/api/devices/${deviceId}`, { method: 'DELETE' });
-    showToast(`Device for ${name} revoked`, 'info');
-    loadDevices();
+    showToast(`Device for ${name} revoked — click Reconnect anytime to pair again`, 'info');
+    await loadDevices();
+    if (state.currentChildId) {
+      api(dashboardUrl(state.currentChildId)).then(renderDashboard).catch(() => {});
+    }
   } catch (err) {
     showToast(err.message || 'Revocation failed', 'error');
   }
@@ -1428,14 +1474,88 @@ if (confirmRemoveBtn) {
 }
 
 // --- PAIRING & ADD CHILD MODAL WIZARD ---
-window.openPairingModal = $('addDeviceBtn').onclick = $('quickPairBtn').onclick = () => {
+function showPairingStep2(res, titleText) {
+  if ($('pairingModalTitle')) {
+    $('pairingModalTitle').textContent = titleText || `Pair ${res.childName || 'Child'}'s Phone`;
+  }
+  $('pairingCodeDisplay').textContent = res.pairingCode;
+  $('qrCodeContainer').innerHTML = res.qrDataUrl ? `<img src="${res.qrDataUrl}" alt="Pairing QR Code">` : '<span>QR Ready</span>';
+
+  const parentId = state.dashboardData?.parent?.id;
+  if (parentId && res.child) {
+    const stored = getStoredChildren(parentId);
+    if (!stored.some(c => c.id === res.child.id)) {
+      stored.push(res.child);
+      setStoredChildren(parentId, stored);
+    }
+  }
+
+  state.currentChildId = res.childId;
+  state.currentChildName = res.childName;
+
+  $('pairingStep1').style.display = 'none';
+  $('pairingStep2').style.display = 'block';
+  startPairingCountdown(res.expiresAt);
+}
+
+window.reconnectChild = async function(childId, childName) {
+  if (!childId) {
+    openPairingModal();
+    return;
+  }
+  try {
+    const res = await api('/api/pairing/generate', {
+      method: 'POST',
+      body: JSON.stringify({ childId })
+    });
+    openModal('pairingModal');
+    showPairingStep2(res, `Reconnect ${res.childName || childName || 'Child'}'s Phone`);
+    showToast(`New reconnect code ${res.pairingCode} generated for ${res.childName || childName}!`, 'success');
+  } catch (err) {
+    showToast(err.message || 'Failed to generate reconnect code', 'error');
+  }
+};
+
+window.openPairingModal = $('addDeviceBtn').onclick = () => {
+  if ($('pairingModalTitle')) $('pairingModalTitle').textContent = 'Pair Child Android Device';
   $('pairingStep1').style.display = 'block';
   $('pairingStep2').style.display = 'none';
   if ($('pairingChildNameInput')) $('pairingChildNameInput').value = '';
   if ($('pairingChildAgeInput')) $('pairingChildAgeInput').value = '10';
   if ($('pairingChildLimitInput')) $('pairingChildLimitInput').value = '120';
+
+  const reconnectBox = $('reconnectExistingBox');
+  const selectEl = $('reconnectChildSelect');
+  if (reconnectBox && selectEl) {
+    const children = state.children || [];
+    if (children.length > 0) {
+      selectEl.innerHTML = children.map(c => `<option value="${escAttr(c.id)}" ${c.id === state.currentChildId ? 'selected' : ''}>${escAttr(c.name)}</option>`).join('');
+      reconnectBox.style.display = 'block';
+    } else {
+      reconnectBox.style.display = 'none';
+    }
+  }
   openModal('pairingModal');
 };
+
+if ($('quickPairBtn')) {
+  $('quickPairBtn').onclick = () => {
+    if (state.currentChildId) {
+      reconnectChild(state.currentChildId, state.currentChildName);
+    } else {
+      openPairingModal();
+    }
+  };
+}
+
+if ($('reconnectSelectedBtn')) {
+  $('reconnectSelectedBtn').onclick = () => {
+    const selectEl = $('reconnectChildSelect');
+    const childId = selectEl?.value;
+    const childName = selectEl?.options?.[selectEl.selectedIndex]?.textContent || 'Child';
+    if (childId) reconnectChild(childId, childName);
+  };
+}
 
 // 1. Save Profile Only (Pair Later)
 if ($('saveChildOnlyBtn')) {
@@ -1500,26 +1620,7 @@ $('generateKeyBtn').onclick = async () => {
       body: JSON.stringify({ childName, childAge, dailyLimitMinutes })
     });
 
-    $('pairingCodeDisplay').textContent = res.pairingCode;
-    $('qrCodeContainer').innerHTML = res.qrDataUrl ? `<img src="${res.qrDataUrl}" alt="Pairing QR Code">` : '<span>QR Ready</span>';
-
-    // Store in local storage to preserve across serverless recycles
-    const parentId = state.dashboardData?.parent?.id;
-    if (parentId && res.child) {
-      const stored = getStoredChildren(parentId);
-      if (!stored.some(c => c.id === res.child.id)) {
-        stored.push(res.child);
-        setStoredChildren(parentId, stored);
-      }
-    }
-
-    state.currentChildId = res.childId;
-    state.currentChildName = res.childName;
-
-    $('pairingStep1').style.display = 'none';
-    $('pairingStep2').style.display = 'block';
-
-    startPairingCountdown(res.expiresAt);
+    showPairingStep2(res, `Pair ${childName}'s Phone`);
     showToast(`Pairing code ${res.pairingCode} generated for ${childName}!`, 'success');
   } catch (err) {
     showToast(err.message || 'Failed to generate code', 'error');
@@ -1710,6 +1811,6 @@ setLanguage(state.lang);
 document.addEventListener('click', (e) => {
   const btn = e.target.closest('a[href*="/download/apk"], a[href*="KidSafe-Monitor.apk"], #downloadApkHeaderBtn');
   if (btn) {
-    showToast('📥 Starting download: KidSafe-Monitor.apk (v1.0.14)... Check your downloads!', 'success');
+    showToast('📥 Starting download: KidSafe-Monitor.apk (v1.0.15)... Check your downloads!', 'success');
   }
 });
