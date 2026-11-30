@@ -744,7 +744,7 @@ function renderDashboard(data) {
   } else {
     loadFilteredTimeline(state.timelineFilter);
   }
-  renderLimitsTab(limits, summary.limitMinutes);
+  renderLimitsTab(limits, summary.limitMinutes, mostUsedApps);
   renderReportsTab(child, summary, mostUsedApps);
 
   // Alerts Badge
@@ -903,7 +903,19 @@ function renderMostUsedApps(apps, limits) {
   }
 
   apps.forEach(app => {
-    const limit = (limits || []).find(l => l.package === app.package) || { dailyLimitMinutes: 60, isBlocked: false };
+    const limit = (limits || []).find(l => l.package === app.package) || null;
+    const usedMins = Math.round((app.durationMs || 0) / 60000);
+    const isOver = limit && limit.dailyLimitMinutes > 0 && usedMins >= limit.dailyLimitMinutes;
+    let statusHtml = '<span class="status-pill ok">No limit set</span>';
+    if (limit) {
+      if (limit.isBlocked) {
+        statusHtml = '<span class="status-pill danger">🔒 Locked</span>';
+      } else if (isOver) {
+        statusHtml = `<span class="status-pill danger">⏳ Overlimit (${limit.dailyLimitMinutes}m)</span>`;
+      } else {
+        statusHtml = `<span class="status-pill ok">⏱ ${limit.dailyLimitMinutes}m limit</span>`;
+      }
+    }
     const tr = document.createElement('tr');
     tr.innerHTML = `
       <td>
@@ -917,13 +929,9 @@ function renderMostUsedApps(apps, limits) {
       </td>
       <td><span class="category-badge">${app.category}</span></td>
       <td style="font-weight: 700;">${fmtDuration(app.durationMs)}</td>
+      <td>${statusHtml}</td>
       <td>
-        ${limit.isBlocked 
-          ? '<span class="status-pill danger">🚫 Blocked</span>' 
-          : `<span class="status-pill ok">⏱ ${limit.dailyLimitMinutes}m limit</span>`}
-      </td>
-      <td>
-        <button class="btn btn-secondary" style="font-size: 12px; padding: 4px 10px;" onclick="openAppLimitModal('${app.package}', '${app.name}')">
+        <button class="btn btn-secondary" style="font-size: 12px; padding: 4px 10px;" onclick="openAppLimitModal('${app.package}', '${String(app.name || app.package).replace(/'/g, "\\'")}')">
           Edit Rule
         </button>
       </td>
@@ -992,8 +1000,28 @@ document.querySelectorAll('.filter-chip').forEach(chip => {
   };
 });
 
+const DEFAULT_MANAGED_APPS = [
+  { package: 'com.instagram.android', name: 'Instagram', category: 'Social', dailyLimitMinutes: 30, isBlocked: false },
+  { package: 'com.google.android.youtube', name: 'YouTube', category: 'Entertainment', dailyLimitMinutes: 60, isBlocked: false },
+  { package: 'com.facebook.katana', name: 'Facebook', category: 'Social', dailyLimitMinutes: 30, isBlocked: false }
+];
+
+function getMergedLimits(limits) {
+  const saved = Array.isArray(limits) ? limits : [];
+  const merged = DEFAULT_MANAGED_APPS.map(def => {
+    const found = saved.find(l => l.package === def.package);
+    return found ? { ...def, ...found } : { ...def };
+  });
+  for (const s of saved) {
+    if (!merged.some(m => m.package === s.package)) {
+      merged.push({ ...s });
+    }
+  }
+  return merged;
+}
+
 // Render Limits Tab
-function renderLimitsTab(limits, dailyLimitMinutes) {
+function renderLimitsTab(limits, dailyLimitMinutes, apps) {
   const slider = $('dailyLimitSlider');
   const display = $('dailyLimitValueDisplay');
   slider.value = dailyLimitMinutes || 120;
@@ -1006,23 +1034,40 @@ function renderLimitsTab(limits, dailyLimitMinutes) {
   const container = $('limitsListContainer');
   container.innerHTML = '';
 
-  (limits || []).forEach(lim => {
+  const mergedLimits = getMergedLimits(limits);
+  const usedApps = apps || state.dashboardData?.mostUsedApps || [];
+
+  mergedLimits.forEach(lim => {
+    const appStat = usedApps.find(a => a.package === lim.package);
+    const usedMins = appStat ? Math.round((appStat.durationMs || 0) / 60000) : 0;
+    const isOver = lim.dailyLimitMinutes > 0 && usedMins >= lim.dailyLimitMinutes;
+    const statusBadge = lim.isBlocked
+      ? '<span class="status-pill danger" style="font-size: 11px;">🔒 Locked</span>'
+      : (isOver
+          ? `<span class="status-pill danger" style="font-size: 11px;">⏳ Overlimit (${usedMins}m used)</span>`
+          : `<span class="status-pill ok" style="font-size: 11px;">Used today: ${usedMins}m</span>`);
+
     const card = document.createElement('div');
     card.className = 'summary-card';
     card.style.flexDirection = 'row';
     card.style.justifyContent = 'space-between';
     card.style.alignItems = 'center';
+    card.style.flexWrap = 'wrap';
+    card.style.gap = '12px';
     card.innerHTML = `
       <div>
-        <div style="font-weight: 700; font-size: 15px;">${lim.name}</div>
-        <div style="font-size: 12px; color: var(--text-muted);">${lim.package} • ${lim.category}</div>
+        <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap;">
+          <span style="font-weight: 700; font-size: 15px;">${lim.name}</span>
+          ${statusBadge}
+        </div>
+        <div style="font-size: 12px; color: var(--text-muted); margin-top: 2px;">${lim.package} • ${lim.category}</div>
       </div>
-      <div style="display: flex; align-items: center; gap: 14px;">
+      <div style="display: flex; align-items: center; gap: 12px; flex-wrap: wrap;">
         <label style="font-size: 13px; font-weight: 600;">Daily limit:
-          <input type="number" class="login-input" style="width: 70px; display: inline-block; padding: 4px 8px; margin-left: 6px;" value="${lim.dailyLimitMinutes}" id="limitInput-${lim.package}"> mins
+          <input type="number" min="1" max="720" class="login-input" style="width: 74px; display: inline-block; padding: 4px 8px; margin-left: 6px;" value="${lim.dailyLimitMinutes}" id="limitInput-${lim.package}"> mins
         </label>
         <button class="btn ${lim.isBlocked ? 'btn-primary' : 'btn-secondary'}" style="font-size: 12px; padding: 6px 12px;" onclick="toggleBlockApp('${lim.package}', ${!lim.isBlocked})">
-          ${lim.isBlocked ? 'Unblock' : '🚫 Block'}
+          ${lim.isBlocked ? '🔓 Unlock' : '🔒 Lock Now'}
         </button>
       </div>
     `;
@@ -1033,12 +1078,16 @@ function renderLimitsTab(limits, dailyLimitMinutes) {
 // Save All Limits
 $('saveAllLimitsBtn').onclick = async () => {
   const dailyLimitMinutes = parseInt($('dailyLimitSlider').value, 10);
-  const limits = (state.dashboardData?.limits || []).map(l => {
+  const merged = getMergedLimits(state.dashboardData?.limits || []);
+  const limits = merged.map(l => {
     const input = $(`limitInput-${l.package}`);
+    const parsed = input ? parseInt(input.value, 10) : l.dailyLimitMinutes;
     return {
       package: l.package,
-      dailyLimitMinutes: input ? parseInt(input.value, 10) || 60 : l.dailyLimitMinutes,
-      isBlocked: l.isBlocked
+      name: l.name,
+      category: l.category,
+      dailyLimitMinutes: Number.isFinite(parsed) && parsed > 0 ? parsed : l.dailyLimitMinutes,
+      isBlocked: Boolean(l.isBlocked)
     };
   });
 
@@ -1051,25 +1100,88 @@ $('saveAllLimitsBtn').onclick = async () => {
         dailyLimitMinutes
       })
     });
-    showToast('Screen time limits saved & synced to child device!', 'success');
+    showToast('Screen time limits & app locks saved! Syncing to child device...', 'success');
+    api(dashboardUrl(state.currentChildId)).then(renderDashboard).catch(() => {});
   } catch (err) {
     showToast(err.message || 'Failed to save limits', 'error');
   }
 };
 
 window.toggleBlockApp = async function(pkg, isBlocked) {
-  const currentLimits = state.dashboardData?.limits || [];
-  const updated = currentLimits.map(l => l.package === pkg ? { ...l, isBlocked } : l);
+  const merged = getMergedLimits(state.dashboardData?.limits || []);
+  const target = merged.find(l => l.package === pkg) || { package: pkg, name: pkg, category: 'Other', dailyLimitMinutes: 30 };
+  const input = $(`limitInput-${pkg}`);
+  const parsed = input ? parseInt(input.value, 10) : target.dailyLimitMinutes;
+  const mins = Number.isFinite(parsed) && parsed > 0 ? parsed : target.dailyLimitMinutes;
   try {
     await api('/api/limits', {
       method: 'POST',
-      body: JSON.stringify({ childId: state.currentChildId, limits: updated })
+      body: JSON.stringify({
+        childId: state.currentChildId,
+        package: target.package,
+        name: target.name,
+        category: target.category,
+        dailyLimitMinutes: mins,
+        isBlocked
+      })
     });
-    showToast(`${pkg} ${isBlocked ? 'blocked' : 'unblocked'}`, 'success');
-    api(`/api/dashboard?childId=${state.currentChildId}`).then(renderDashboard);
+    showToast(`${target.name} ${isBlocked ? 'locked — will block on child phone!' : 'unlocked!'}`, 'success');
+    api(dashboardUrl(state.currentChildId)).then(renderDashboard);
   } catch (err) {
     showToast(err.message || 'Action failed', 'error');
   }
+};
+
+window.openAppLimitModal = function(pkg, name) {
+  const list = $('limitsList');
+  if (!list) return;
+  const saved = (state.dashboardData?.limits || []).find(l => l.package === pkg);
+  const currentMins = saved ? saved.dailyLimitMinutes : 30;
+  const currentBlocked = saved ? Boolean(saved.isBlocked) : false;
+
+  list.innerHTML = `
+    <div style="display: flex; flex-direction: column; gap: 12px;">
+      <div>
+        <div style="font-weight: 700; font-size: 16px;">${name || pkg}</div>
+        <div style="font-size: 12px; color: var(--text-muted);">${pkg}</div>
+      </div>
+      <div>
+        <label style="font-size: 13px; font-weight: 600; display: block; margin-bottom: 6px;">Daily Limit (Minutes)</label>
+        <input id="modalAppLimitMins" type="number" min="1" max="720" class="login-input" value="${currentMins}" style="margin: 0;">
+      </div>
+      <label style="display: flex; align-items: center; gap: 8px; cursor: pointer; font-size: 13px; font-weight: 600;">
+        <input id="modalAppBlockedCheck" type="checkbox" ${currentBlocked ? 'checked' : ''} style="width: 18px; height: 18px; accent-color: var(--danger);">
+        Lock this app immediately (always block)
+      </label>
+      <div style="display: flex; gap: 10px; justify-content: flex-end; margin-top: 6px;">
+        <button class="btn btn-secondary" onclick="closeModal('limitsModal')">Cancel</button>
+        <button class="btn btn-primary" id="saveSingleModalLimitBtn">Save & Sync Lock</button>
+      </div>
+    </div>
+  `;
+
+  $('saveSingleModalLimitBtn').onclick = async () => {
+    const mins = parseInt($('modalAppLimitMins').value, 10) || 30;
+    const isBlocked = $('modalAppBlockedCheck').checked;
+    try {
+      await api('/api/limits', {
+        method: 'POST',
+        body: JSON.stringify({
+          childId: state.currentChildId,
+          package: pkg,
+          name,
+          dailyLimitMinutes: Math.max(1, mins),
+          isBlocked
+        })
+      });
+      showToast(`Rule saved for ${name || pkg}!`, 'success');
+      closeModal('limitsModal');
+      api(dashboardUrl(state.currentChildId)).then(renderDashboard);
+    } catch (err) {
+      showToast(err.message || 'Failed to save rule', 'error');
+    }
+  };
+  openModal('limitsModal');
 };
 
 // Render Reports Tab
@@ -1579,6 +1691,6 @@ setLanguage(state.lang);
 document.addEventListener('click', (e) => {
   const btn = e.target.closest('a[href*="/download/apk"], a[href*="KidSafe-Monitor.apk"], #downloadApkHeaderBtn');
   if (btn) {
-    showToast('📥 Starting download: KidSafe-Monitor.apk (v1.0.8)... Check your downloads!', 'success');
+    showToast('📥 Starting download: KidSafe-Monitor.apk (v1.0.9)... Check your downloads!', 'success');
   }
 });

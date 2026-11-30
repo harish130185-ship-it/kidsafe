@@ -43,7 +43,7 @@ object UsageCollector {
             lower.contains("youtube") || lower.contains("netflix") || lower.contains("video") || lower.contains("music") || lower.contains("spotify") -> "Entertainment"
             lower.contains("khan") || lower.contains("duolingo") || lower.contains("school") || lower.contains("edu") || lower.contains("learn") -> "Education"
             lower.contains("game") || lower.contains("roblox") || lower.contains("minecraft") || lower.contains("play") -> "Games"
-            lower.contains("whatsapp") || lower.contains("instagram") || lower.contains("snapchat") || lower.contains("chat") || lower.contains("social") -> "Social"
+            lower.contains("whatsapp") || lower.contains("instagram") || lower.contains("facebook") || lower.contains("snapchat") || lower.contains("chat") || lower.contains("social") -> "Social"
             lower.contains("chrome") || lower.contains("browser") || lower.contains("drive") || lower.contains("docs") || lower.contains("office") -> "Productivity"
             lower.startsWith("com.android.") || lower.startsWith("com.google.android.apps.nexuslauncher") -> "System"
             else -> "Other"
@@ -166,5 +166,45 @@ object UsageCollector {
             set(Calendar.MILLISECOND, 0)
         }
         return collect(context, c.timeInMillis, System.currentTimeMillis())
+    }
+
+    fun getPackageUsageTodayMs(context: Context, targetPkg: String): Long {
+        if (!granted(context) || targetPkg.isBlank()) return 0L
+        return try {
+            val c = Calendar.getInstance().apply {
+                set(Calendar.HOUR_OF_DAY, 0)
+                set(Calendar.MINUTE, 0)
+                set(Calendar.SECOND, 0)
+                set(Calendar.MILLISECOND, 0)
+            }
+            val start = c.timeInMillis
+            val end = System.currentTimeMillis()
+            val usm = context.getSystemService(Context.USAGE_STATS_SERVICE) as UsageStatsManager
+            val events = usm.queryEvents(start, end)
+            val event = UsageEvents.Event()
+            var began: Long? = null
+            var total = 0L
+
+            while (events.hasNextEvent()) {
+                events.getNextEvent(event)
+                if (event.packageName != targetPkg) continue
+                val t = event.timeStamp.coerceIn(start, end)
+                when (event.eventType) {
+                    UsageEvents.Event.ACTIVITY_RESUMED -> if (began == null) began = t
+                    UsageEvents.Event.ACTIVITY_PAUSED, UsageEvents.Event.ACTIVITY_STOPPED -> {
+                        if (began != null) {
+                            total += (t - began).coerceAtLeast(0L)
+                            began = null
+                        }
+                    }
+                }
+            }
+            if (began != null) {
+                total += (end - began).coerceAtLeast(0L)
+            }
+            total
+        } catch (_: Exception) {
+            0L
+        }
     }
 }

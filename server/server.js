@@ -19,6 +19,8 @@ const APP_CATALOG = {
   'com.google.android.apps.youtube.kids': { name: 'YouTube Kids', category: 'Education', icon: 'youtube' },
   'com.whatsapp': { name: 'WhatsApp', category: 'Social', icon: 'message-circle' },
   'com.instagram.android': { name: 'Instagram', category: 'Social', icon: 'camera' },
+  'com.facebook.katana': { name: 'Facebook', category: 'Social', icon: 'users' },
+  'com.facebook.lite': { name: 'Facebook Lite', category: 'Social', icon: 'users' },
   'com.snapchat.android': { name: 'Snapchat', category: 'Social', icon: 'ghost' },
   'com.android.chrome': { name: 'Google Chrome', category: 'Productivity', icon: 'globe' },
   'org.khanacademy.android': { name: 'Khan Academy', category: 'Education', icon: 'book-open' },
@@ -409,11 +411,11 @@ async function requestHandler(req, res) {
     if (req.method === 'GET' && (pathname === '/api/app-version' || pathname === '/api/version')) {
       const versionInfo = {
         ok: true,
-        versionName: process.env.LATEST_APP_VERSION || '1.0.8',
-        versionCode: parseInt(process.env.LATEST_VERSION_CODE || '9', 10),
+        versionName: process.env.LATEST_APP_VERSION || '1.0.9',
+        versionCode: parseInt(process.env.LATEST_VERSION_CODE || '10', 10),
         downloadUrl: '/download/apk',
-        releaseNotes: 'KidSafe Monitor update with automatic background sync and instant remote refresh',
-        publishedAt: '2026-11-28T16:25:00Z'
+        releaseNotes: 'KidSafe Monitor update with Instagram, YouTube, and Facebook overlimit app lock',
+        publishedAt: '2026-11-30T12:10:00Z'
       };
       return respond(res, 200, versionInfo);
     }
@@ -1181,17 +1183,21 @@ async function requestHandler(req, res) {
       }
 
       let childId = url.searchParams.get('childId');
+      let dailyLimitMinutes = 120;
       if (device) {
         childId = device.childId;
+        const owned = await dbStore.getChildById(childId);
+        if (owned) dailyLimitMinutes = Number(owned.dailyLimitMinutes) || 120;
       } else if (parentUser) {
         const children = await dbStore.getChildrenByParent(parentUser.id);
         const owned = children.find(c => c.id === childId) || children[0];
         if (!owned) return respond(res, 200, { limits: [] });
         childId = owned.id;
+        dailyLimitMinutes = Number(owned.dailyLimitMinutes) || 120;
       }
 
       const limits = await dbStore.getLimitsForChild(childId);
-      return respond(res, 200, { limits });
+      return respond(res, 200, { ok: true, limits, dailyLimitMinutes });
     }
 
     // Device heartbeat / lightweight sync-request poll (called by background service on child phone)
@@ -1579,6 +1585,7 @@ async function requestHandler(req, res) {
         return respond(res, 400, { error: 'package or limits array is required' });
       }
 
+      await dbStore.requestChildSync(childId, Date.now());
       broadcastEvent('limits_updated', { childId, limits: updatedLimits });
       return respond(res, 200, { ok: true, limits: updatedLimits });
     }
