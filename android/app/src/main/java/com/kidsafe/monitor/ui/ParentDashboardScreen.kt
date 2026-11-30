@@ -100,7 +100,8 @@ fun ParentDashboardScreen(
     var hasUsageAccess by remember { mutableStateOf(UsageCollector.granted(context)) }
     var hasAccessibilityAccess by remember { mutableStateOf(MonitorManager.isAccessibilityServiceEnabled(context)) }
     var hasOverlayAccess by remember { mutableStateOf(Settings.canDrawOverlays(context)) }
-    var hasBatteryUnrestricted by remember { mutableStateOf(MonitorManager.isBatteryOptimizationIgnored(context)) }
+    var hasBatteryUnrestricted by remember { mutableStateOf(MonitorManager.isBatteryStepSatisfied(context)) }
+    var awaitingBatteryReturn by remember { mutableStateOf(false) }
     var hasNotificationPermission by remember {
         mutableStateOf(
             Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
@@ -203,7 +204,7 @@ fun ParentDashboardScreen(
                 hasUsageAccess = UsageCollector.granted(context)
                 hasAccessibilityAccess = MonitorManager.isAccessibilityServiceEnabled(context)
                 hasOverlayAccess = Settings.canDrawOverlays(context)
-                hasBatteryUnrestricted = MonitorManager.isBatteryOptimizationIgnored(context)
+                hasBatteryUnrestricted = MonitorManager.isBatteryStepSatisfied(context)
                 hasNotificationPermission = Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
                     ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
                 isPaired = SecurePrefs.getSecret(context, "device_token").isNotBlank() &&
@@ -259,7 +260,21 @@ fun ParentDashboardScreen(
             !hasUsageAccess -> MonitorManager.openUsageAccessSettings(context)
             !hasAccessibilityAccess -> MonitorManager.openAccessibilitySettings(context)
             !hasOverlayAccess -> MonitorManager.openOverlaySettings(context)
-            !hasBatteryUnrestricted -> MonitorManager.openBatteryUnrestrictedSettings(context)
+            !hasBatteryUnrestricted && !awaitingBatteryReturn -> {
+                awaitingBatteryReturn = true
+                MonitorManager.openBatteryUnrestrictedSettings(context)
+            }
+            !hasBatteryUnrestricted && awaitingBatteryReturn -> {
+                prefs.edit().putBoolean("battery_step_confirmed", true).apply()
+                hasBatteryUnrestricted = MonitorManager.isBatteryStepSatisfied(context)
+                if (hasUsageAccess && !MonitorManager.isConsentGranted(context)) {
+                    MonitorManager.setConsentGranted(context, true)
+                    isMonitoringActive = true
+                }
+                if (hasUsageAccess && hasAccessibilityAccess && hasNotificationPermission && isPaired) {
+                    showQuickSetupSheet = false
+                }
+            }
             else -> {
                 if (hasUsageAccess && !MonitorManager.isConsentGranted(context)) {
                     MonitorManager.setConsentGranted(context, true)
@@ -275,6 +290,7 @@ fun ParentDashboardScreen(
         !hasUsageAccess -> "2. Enable Usage Access →"
         !hasAccessibilityAccess -> "3. Enable App Lock →"
         !hasOverlayAccess -> "4. Allow Lock Pop-up →"
+        !hasBatteryUnrestricted && awaitingBatteryReturn -> "Done — I Enabled Battery Unrestricted ✓"
         !hasBatteryUnrestricted -> "5. Set Battery Unrestricted →"
         else -> "Finish & Activate Protection ✓"
     }
@@ -451,7 +467,7 @@ fun ParentDashboardScreen(
                             isHighlighted = hasNotificationPermission && hasUsageAccess && !hasAccessibilityAccess,
                             buttonText = "Enable",
                             extraLinkText = if (!hasAccessibilityAccess) "Grayed out? Open App Info (Allow Restricted)" else null,
-                            onExtraLink = { MonitorManager.openBatteryUnrestrictedSettings(context) },
+                            onExtraLink = { MonitorManager.openAppInfoSettings(context) },
                             onAction = {
                                 markSetupConsentIfReady()
                                 MonitorManager.openAccessibilitySettings(context)
@@ -472,15 +488,28 @@ fun ParentDashboardScreen(
 
                         PermissionSetupRow(
                             title = "5. Keep Always On (Battery)",
-                            subtitle = "Prevents phone from turning off App Lock & sync",
+                            subtitle = if (awaitingBatteryReturn) {
+                                "Pick Unrestricted / High background power, then tap Done below"
+                            } else {
+                                "Opens App Battery Usage directly (pick Unrestricted)"
+                            },
                             isGranted = hasBatteryUnrestricted,
                             isHighlighted = hasNotificationPermission && hasUsageAccess && hasAccessibilityAccess && hasOverlayAccess && !hasBatteryUnrestricted,
-                            buttonText = "Set",
-                            extraLinkText = if (!hasBatteryUnrestricted && MonitorManager.hasOemAutostartSetting(context)) "Also Enable Autostart (Xiaomi/Realme/Vivo)" else null,
-                            onExtraLink = { MonitorManager.openOemAutostartSettings(context) },
+                            buttonText = if (awaitingBatteryReturn) "I Enabled It ✓" else "Set",
+                            extraLinkText = if (!hasBatteryUnrestricted) "Open Battery Optimization List (High Power)" else null,
+                            onExtraLink = {
+                                awaitingBatteryReturn = true
+                                MonitorManager.openBatteryOptimizationList(context)
+                            },
                             onAction = {
                                 markSetupConsentIfReady()
-                                MonitorManager.openBatteryUnrestrictedSettings(context)
+                                if (awaitingBatteryReturn) {
+                                    prefs.edit().putBoolean("battery_step_confirmed", true).apply()
+                                    hasBatteryUnrestricted = MonitorManager.isBatteryStepSatisfied(context)
+                                } else {
+                                    awaitingBatteryReturn = true
+                                    MonitorManager.openBatteryUnrestrictedSettings(context)
+                                }
                             }
                         )
                     }

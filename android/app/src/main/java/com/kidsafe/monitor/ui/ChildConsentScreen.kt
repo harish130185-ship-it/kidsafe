@@ -68,7 +68,7 @@ fun ChildConsentScreen(
     var hasUsageAccess by remember { mutableStateOf(UsageCollector.granted(context)) }
     var hasAccessibilityAccess by remember { mutableStateOf(MonitorManager.isAccessibilityServiceEnabled(context)) }
     var hasOverlayAccess by remember { mutableStateOf(Settings.canDrawOverlays(context)) }
-    var hasBatteryUnrestricted by remember { mutableStateOf(MonitorManager.isBatteryOptimizationIgnored(context)) }
+    var hasBatteryUnrestricted by remember { mutableStateOf(MonitorManager.isBatteryStepSatisfied(context)) }
     var serverUrl by remember { mutableStateOf(prefs.getString("server_url", "https://kidsafe.railplus.in") ?: "https://kidsafe.railplus.in") }
     var deviceToken by remember { mutableStateOf(SecurePrefs.getSecret(context, "device_token")) }
     var pairedChildName by remember { mutableStateOf(prefs.getString("child_name", "Not Paired") ?: "Not Paired") }
@@ -85,7 +85,7 @@ fun ChildConsentScreen(
                 hasUsageAccess = UsageCollector.granted(context)
                 hasAccessibilityAccess = MonitorManager.isAccessibilityServiceEnabled(context)
                 hasOverlayAccess = Settings.canDrawOverlays(context)
-                hasBatteryUnrestricted = MonitorManager.isBatteryOptimizationIgnored(context)
+                hasBatteryUnrestricted = MonitorManager.isBatteryStepSatisfied(context)
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -555,7 +555,7 @@ fun ChildConsentScreen(
                             fontWeight = FontWeight.Medium
                         )
                         TextButton(
-                            onClick = { MonitorManager.openBatteryUnrestrictedSettings(context) },
+                            onClick = { MonitorManager.openAppInfoSettings(context) },
                             contentPadding = PaddingValues(0.dp)
                         ) {
                             Text("If Grayed Out: Open App Info", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = IndigoPrimary)

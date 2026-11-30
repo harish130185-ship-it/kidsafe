@@ -1,6 +1,7 @@
 package com.kidsafe.monitor.service
 
 import android.Manifest
+import android.app.ActivityManager
 import android.app.AlarmManager
 import android.app.Notification
 import android.app.NotificationChannel
@@ -68,6 +69,21 @@ object MonitorManager {
         }
     }
 
+    fun isBackgroundRestricted(context: Context): Boolean {
+        return try {
+            val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager ?: return false
+            am.isBackgroundRestricted
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    fun isBatteryStepSatisfied(context: Context): Boolean {
+        if (isBatteryOptimizationIgnored(context)) return true
+        val prefs = context.getSharedPreferences("kidsafe_prefs", Context.MODE_PRIVATE)
+        return prefs.getBoolean("battery_step_confirmed", false) && !isBackgroundRestricted(context)
+    }
+
     fun openUsageAccessSettings(context: Context) {
         val targeted = Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS).apply {
             data = Uri.fromParts("package", context.packageName, null)
@@ -84,7 +100,7 @@ object MonitorManager {
                 flags = Intent.FLAG_ACTIVITY_NEW_TASK
             })
         } catch (_: Exception) {
-            openBatteryUnrestrictedSettings(context)
+            openAppInfoSettings(context)
         }
     }
 
@@ -94,7 +110,7 @@ object MonitorManager {
                 flags = Intent.FLAG_ACTIVITY_NEW_TASK
             })
         } catch (_: Exception) {
-            openBatteryUnrestrictedSettings(context)
+            openAppInfoSettings(context)
         }
     }
 
@@ -112,7 +128,7 @@ object MonitorManager {
                     flags = Intent.FLAG_ACTIVITY_NEW_TASK
                 })
             } catch (_: Exception) {
-                openBatteryUnrestrictedSettings(context)
+                openAppInfoSettings(context)
             }
         }
     }
@@ -180,7 +196,7 @@ object MonitorManager {
         }
     }
 
-    fun openBatteryUnrestrictedSettings(context: Context) {
+    fun openAppInfoSettings(context: Context) {
         try {
             context.startActivity(
                 Intent(
@@ -193,6 +209,21 @@ object MonitorManager {
         }
     }
 
+    fun openBatteryUnrestrictedSettings(context: Context) {
+        // Direct App Battery Usage screen (Android 12+ / Vivo Funtouch 5.0 AdvancedPowerUsageDetailActivity)
+        val detailIntent = Intent("android.settings.VIEW_ADVANCED_POWER_USAGE_DETAIL").apply {
+            data = Uri.fromParts("package", context.packageName, null)
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK
+        }
+        try {
+            if (detailIntent.resolveActivity(context.packageManager) != null) {
+                context.startActivity(detailIntent)
+                return
+            }
+        } catch (_: Exception) {}
+        openBatteryOptimizationList(context)
+    }
+
     fun openBatteryOptimizationList(context: Context) {
         try {
             context.startActivity(
@@ -201,7 +232,7 @@ object MonitorManager {
                 }
             )
         } catch (_: Exception) {
-            openBatteryUnrestrictedSettings(context)
+            openAppInfoSettings(context)
         }
     }
 
@@ -222,6 +253,7 @@ object MonitorManager {
             Intent().setComponent(ComponentName("com.iqoo.secure", "com.iqoo.secure.ui.phoneoptimize.AddWhiteListActivity")),
             Intent().setComponent(ComponentName("com.iqoo.secure", "com.iqoo.secure.ui.phoneoptimize.BgStartUpManager")),
             Intent().setComponent(ComponentName("com.vivo.permissionmanager", "com.vivo.permissionmanager.activity.BgStartUpManagerActivity")),
+            Intent().setComponent(ComponentName("com.vivo.imanager", "com.iqoo.secure.MainGuideActivity")),
             Intent().setComponent(ComponentName("com.huawei.systemmanager", "com.huawei.systemmanager.startupmgr.ui.StartupNormalAppListActivity"))
         )
         for (intent in candidates) {
@@ -233,7 +265,7 @@ object MonitorManager {
                 }
             } catch (_: Exception) {}
         }
-        openBatteryUnrestrictedSettings(context)
+        openBatteryOptimizationList(context)
     }
 
     fun isAccessibilityServiceEnabled(context: Context): Boolean {
