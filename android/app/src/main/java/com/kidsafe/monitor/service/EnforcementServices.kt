@@ -28,7 +28,8 @@ class KidSafeDeviceAdminReceiver : DeviceAdminReceiver() {
 
 class KidSafeAccessibilityService : AccessibilityService() {
 
-    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val serviceExceptionHandler = CoroutineExceptionHandler { _, _ -> }
+    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO + serviceExceptionHandler)
     private var monitorJob: Job? = null
     @Volatile
     private var lastForegroundPackage: String = ""
@@ -49,48 +50,81 @@ class KidSafeAccessibilityService : AccessibilityService() {
     override fun onServiceConnected() {
         super.onServiceConnected()
         serviceScope.launch {
-            MonitorManager.syncLimitsFromServer(applicationContext)
+            try {
+                MonitorManager.schedulePeriodicSync(applicationContext)
+                MonitorManager.scheduleBackgroundHeartbeat(applicationContext)
+                MonitorManager.syncLimitsFromServer(applicationContext)
+                if (MonitorManager.isConsentGranted(applicationContext)) {
+                    MonitorManager.performSync(applicationContext)
+                }
+            } catch (_: Throwable) {}
         }
         if (monitorJob?.isActive == true) return
-        // Watch active foreground app every 10s so overlimit or remote Lock triggers mid-session
+        // Watch active foreground app every 10s so overlimit, remote Lock, and background sync work reliably
         monitorJob = serviceScope.launch {
+            var lastHeartbeatEnsureAt = 0L
             while (isActive) {
                 delay(10_000L)
-                val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
-                val isInteractive = pm?.isInteractive ?: false
-                if (isInteractive) {
-                    val limitAge = System.currentTimeMillis() - MonitorManager.lastLimitsSyncAt
-                    if (limitAge >= 15_000L || MonitorManager.shouldSyncRemote(applicationContext)) {
-                        MonitorManager.syncLimitsFromServer(applicationContext)
+                try {
+                    val now = System.currentTimeMillis()
+                    if (now - lastHeartbeatEnsureAt >= 120_000L) {
+                        lastHeartbeatEnsureAt = now
+                        MonitorManager.scheduleBackgroundHeartbeat(applicationContext)
                     }
-                    val pkg = lastForegroundPackage
-                    if (pkg.isNotBlank() && !isIgnoredPackage(pkg)) {
-                        checkAndEnforce(pkg)
+                    val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
+                    val isInteractive = pm?.isInteractive ?: false
+                    if (isInteractive) {
+                        val remoteSync = MonitorManager.shouldSyncRemote(applicationContext)
+                        val syncAge = now - MonitorManager.lastSyncSuccessAt
+                        if (MonitorManager.isConsentGranted(applicationContext) && (syncAge >= 45_000L || remoteSync)) {
+                            MonitorManager.performSync(applicationContext)
+                        } else {
+                            val limitAge = now - MonitorManager.lastLimitsSyncAt
+                            if (limitAge >= 15_000L || remoteSync) {
+                                MonitorManager.syncLimitsFromServer(applicationContext)
+                            }
+                        }
+                        val pkg = lastForegroundPackage
+                        if (pkg.isNotBlank() && !isIgnoredPackage(pkg)) {
+                            checkAndEnforce(pkg)
+                        }
                     }
-                }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Throwable) {}
             }
         }
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
-        if (event?.eventType != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) return
-        val packageName = event.packageName?.toString() ?: return
-        if (packageName == applicationContext.packageName ||
-            packageName.contains("launcher", ignoreCase = true) ||
-            packageName == "com.miui.home"
-        ) {
-            lastForegroundPackage = ""
-            return
-        }
-        if (isIgnoredPackage(packageName)) return
+        try {
+            if (event?.eventType != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) return
+            val packageName = event.packageName?.toString() ?: return
+            if (packageName == applicationContext.packageName ||
+                packageName.contains("launcher", ignoreCase = true) ||
+                packageName == "com.miui.home"
+            ) {
+                lastForegroundPackage = ""
+                return
+            }
+            if (isIgnoredPackage(packageName)) return
 
-        lastForegroundPackage = packageName
-        serviceScope.launch {
-            checkAndEnforce(packageName)
-        }
+            lastForegroundPackage = packageName
+            serviceScope.launch {
+                try {
+                    checkAndEnforce(packageName)
+                    if (MonitorManager.isConsentGranted(applicationContext) &&
+                        System.currentTimeMillis() - MonitorManager.lastSyncSuccessAt >= 45_000L
+                    ) {
+                        MonitorManager.performSync(applicationContext)
+                    }
+                } catch (_: Throwable) {}
+            }
+        } catch (_: Throwable) {}
     }
 
     private suspend fun checkAndEnforce(packageName: String) {
+        try {
         val db = AppDatabase.getInstance(applicationContext)
         var limit = db.activityDao().getAppLimit(packageName)
         if (limit == null && System.currentTimeMillis() - MonitorManager.lastLimitsSyncAt >= 10_000L) {
@@ -168,6 +202,9 @@ class KidSafeAccessibilityService : AccessibilityService() {
                 }
             }, 120L)
         }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Throwable) {}
     }
 
     override fun onInterrupt() {}

@@ -1,6 +1,7 @@
 package com.kidsafe.monitor.service
 
 import android.Manifest
+import android.app.AlarmManager
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -13,6 +14,7 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
+import android.net.Uri
 import android.os.BatteryManager
 import android.os.Build
 import android.os.IBinder
@@ -43,14 +45,83 @@ enum class SyncOutcome {
 object MonitorManager {
     private const val CHANNEL_ID = "kidsafe_persistent_monitoring"
     private const val NOTIFICATION_ID = 2001
+    private const val ALARM_REQUEST_CODE = 2002
     private const val WORK_NAME = "kidsafe_periodic_sync_work"
     internal const val FOREGROUND_NOTIFICATION_ID = NOTIFICATION_ID
 
     private val syncInFlight = AtomicBoolean(false)
+    private val backgroundScope = CoroutineScope(
+        SupervisorJob() + Dispatchers.IO + CoroutineExceptionHandler { _, _ -> }
+    )
     @Volatile
     internal var lastSyncSuccessAt: Long = 0L
     @Volatile
     internal var lastLimitsSyncAt: Long = 0L
+
+    fun isBatteryOptimizationIgnored(context: Context): Boolean {
+        return try {
+            val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return true
+            pm.isIgnoringBatteryOptimizations(context.packageName)
+        } catch (_: Exception) {
+            true
+        }
+    }
+
+    fun openBatteryUnrestrictedSettings(context: Context) {
+        try {
+            context.startActivity(
+                Intent(
+                    Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                    Uri.parse("package:${context.packageName}")
+                ).apply { flags = Intent.FLAG_ACTIVITY_NEW_TASK }
+            )
+        } catch (_: Exception) {
+            openBatteryOptimizationList(context)
+        }
+    }
+
+    fun openBatteryOptimizationList(context: Context) {
+        try {
+            context.startActivity(
+                Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS).apply {
+                    flags = Intent.FLAG_ACTIVITY_NEW_TASK
+                }
+            )
+        } catch (_: Exception) {
+            openBatteryUnrestrictedSettings(context)
+        }
+    }
+
+    fun hasOemAutostartSetting(context: Context): Boolean {
+        val m = (Build.MANUFACTURER ?: "").lowercase()
+        return m.contains("xiaomi") || m.contains("redmi") || m.contains("poco") ||
+            m.contains("oppo") || m.contains("realme") || m.contains("vivo") ||
+            m.contains("iqoo") || m.contains("oneplus") || m.contains("huawei") ||
+            m.contains("honor") || m.contains("tecno") || m.contains("infinix") || m.contains("itel")
+    }
+
+    fun openOemAutostartSettings(context: Context) {
+        val candidates = listOf(
+            Intent().setComponent(ComponentName("com.miui.securitycenter", "com.miui.permcenter.autostart.AutoStartManagementActivity")),
+            Intent().setComponent(ComponentName("com.coloros.safecenter", "com.coloros.safecenter.permission.startup.StartupAppListActivity")),
+            Intent().setComponent(ComponentName("com.oplus.safecenter", "com.oplus.safecenter.permission.startup.StartupAppListActivity")),
+            Intent().setComponent(ComponentName("com.coloros.safecenter", "com.coloros.safecenter.startupapp.StartupAppListActivity")),
+            Intent().setComponent(ComponentName("com.iqoo.secure", "com.iqoo.secure.ui.phoneoptimize.AddWhiteListActivity")),
+            Intent().setComponent(ComponentName("com.iqoo.secure", "com.iqoo.secure.ui.phoneoptimize.BgStartUpManager")),
+            Intent().setComponent(ComponentName("com.vivo.permissionmanager", "com.vivo.permissionmanager.activity.BgStartUpManagerActivity")),
+            Intent().setComponent(ComponentName("com.huawei.systemmanager", "com.huawei.systemmanager.startupmgr.ui.StartupNormalAppListActivity"))
+        )
+        for (intent in candidates) {
+            try {
+                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                if (context.packageManager.resolveActivity(intent, PackageManager.MATCH_DEFAULT_ONLY) != null) {
+                    context.startActivity(intent)
+                    return
+                }
+            } catch (_: Exception) {}
+        }
+        openBatteryUnrestrictedSettings(context)
+    }
 
     fun isAccessibilityServiceEnabled(context: Context): Boolean {
         return try {
@@ -85,6 +156,7 @@ object MonitorManager {
         if (granted) {
             showPersistentNotification(context)
             schedulePeriodicSync(context)
+            scheduleBackgroundHeartbeat(context)
             syncNow(context)
         } else {
             stopMonitoring(context)
@@ -164,8 +236,44 @@ object MonitorManager {
         )
     }
 
+    fun scheduleBackgroundHeartbeat(context: Context, delayMs: Long = 120_000L) {
+        if (!isConsentGranted(context) && !isAccessibilityServiceEnabled(context)) return
+        try {
+            val am = context.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return
+            val alarmIntent = Intent(context, SyncAlarmReceiver::class.java)
+            val pi = PendingIntent.getBroadcast(
+                context,
+                ALARM_REQUEST_CODE,
+                alarmIntent,
+                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+            )
+            val triggerAt = System.currentTimeMillis() + delayMs.coerceAtLeast(5_000L)
+            am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerAt, pi)
+        } catch (_: Exception) {}
+    }
+
+    fun cancelBackgroundHeartbeat(context: Context) {
+        try {
+            val am = context.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return
+            val pi = PendingIntent.getBroadcast(
+                context,
+                ALARM_REQUEST_CODE,
+                Intent(context, SyncAlarmReceiver::class.java),
+                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_NO_CREATE
+            )
+            if (pi != null) {
+                am.cancel(pi)
+                pi.cancel()
+            }
+        } catch (_: Exception) {}
+    }
+
     fun syncNow(context: Context) {
-        if (!isConsentGranted(context)) return
+        if (!isConsentGranted(context) && !isAccessibilityServiceEnabled(context)) return
+
+        backgroundScope.launch {
+            performSync(context.applicationContext)
+        }
 
         val constraints = Constraints.Builder()
             .setRequiredNetworkType(NetworkType.CONNECTED)
@@ -173,6 +281,7 @@ object MonitorManager {
 
         val oneTimeRequest = OneTimeWorkRequestBuilder<KidSafeSyncWorker>()
             .setConstraints(constraints)
+            .setExpedited(OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST)
             .build()
 
         WorkManager.getInstance(context).enqueueUniqueWork(
@@ -184,6 +293,7 @@ object MonitorManager {
 
     fun stopMonitoring(context: Context) {
         WorkManager.getInstance(context).cancelUniqueWork(WORK_NAME)
+        cancelBackgroundHeartbeat(context)
         try {
             context.stopService(Intent(context, KidSafeMonitoringService::class.java))
         } catch (_: Exception) {}
@@ -442,8 +552,18 @@ class KidSafeMonitoringService : Service() {
         }
         ServiceCompat.startForeground(this, MonitorManager.FOREGROUND_NOTIFICATION_ID, notification, serviceType)
 
+        MonitorManager.schedulePeriodicSync(applicationContext)
+        MonitorManager.scheduleBackgroundHeartbeat(applicationContext)
         startBackgroundLoop()
         return START_STICKY
+    }
+
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        if (MonitorManager.isConsentGranted(applicationContext)) {
+            MonitorManager.scheduleBackgroundHeartbeat(applicationContext, 10_000L)
+            MonitorManager.syncNow(applicationContext)
+        }
+        super.onTaskRemoved(rootIntent)
     }
 
     private fun startBackgroundLoop() {
@@ -480,8 +600,9 @@ class KidSafeMonitoringService : Service() {
     }
 
     override fun onTimeout(startId: Int, fgsType: Int) {
-        // Android 15 (API 35) dataSync 6-hour runtime limit safety: stop cleanly; WorkManager & ScreenReceiver resume later
+        // Android 15 (API 35) dataSync 6-hour runtime limit safety: schedule alarm & WorkManager before stopping
         MonitorManager.schedulePeriodicSync(applicationContext)
+        MonitorManager.scheduleBackgroundHeartbeat(applicationContext, 60_000L)
         stopSelf()
     }
 
@@ -494,6 +615,9 @@ class KidSafeMonitoringService : Service() {
             } catch (_: Exception) {}
             receiverRegistered = false
         }
+        if (MonitorManager.isConsentGranted(applicationContext)) {
+            MonitorManager.scheduleBackgroundHeartbeat(applicationContext, 15_000L)
+        }
         ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
         super.onDestroy()
     }
@@ -504,14 +628,30 @@ class KidSafeSyncWorker(
     workerParams: WorkerParameters
 ) : CoroutineWorker(context, workerParams) {
 
+    override suspend fun getForegroundInfo(): ForegroundInfo {
+        val notification = MonitorManager.buildMonitoringNotification(applicationContext)
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            ForegroundInfo(
+                MonitorManager.FOREGROUND_NOTIFICATION_ID,
+                notification,
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+            )
+        } else {
+            ForegroundInfo(MonitorManager.FOREGROUND_NOTIFICATION_ID, notification)
+        }
+    }
+
     override suspend fun doWork(): Result {
         val context = applicationContext
-        if (!MonitorManager.isConsentGranted(context) || !UsageCollector.granted(context)) {
+        val hasConsent = MonitorManager.isConsentGranted(context)
+        val hasAccess = MonitorManager.isAccessibilityServiceEnabled(context)
+        if (!hasConsent && !hasAccess) {
             return Result.success()
         }
 
+        MonitorManager.scheduleBackgroundHeartbeat(context)
         val outcome = MonitorManager.performSync(context)
-        if (outcome == SyncOutcome.SUCCESS) {
+        if (hasConsent) {
             val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager
             if (pm?.isInteractive == true) {
                 MonitorManager.showPersistentNotification(context)
@@ -526,13 +666,50 @@ class KidSafeSyncWorker(
     }
 }
 
+class SyncAlarmReceiver : BroadcastReceiver() {
+    override fun onReceive(context: Context, intent: Intent?) {
+        val appCtx = context.applicationContext
+        val hasConsent = MonitorManager.isConsentGranted(appCtx)
+        val hasAccess = MonitorManager.isAccessibilityServiceEnabled(appCtx)
+        if (!hasConsent && !hasAccess) return
+
+        val pm = appCtx.getSystemService(Context.POWER_SERVICE) as? PowerManager
+        val isInteractive = pm?.isInteractive ?: false
+        MonitorManager.scheduleBackgroundHeartbeat(
+            appCtx,
+            if (isInteractive) 120_000L else 360_000L
+        )
+        if (hasConsent && isInteractive) {
+            MonitorManager.showPersistentNotification(appCtx)
+        }
+
+        val pendingResult = goAsync()
+        CoroutineScope(SupervisorJob() + Dispatchers.IO + CoroutineExceptionHandler { _, _ -> }).launch {
+            try {
+                withTimeoutOrNull(8_500L) {
+                    MonitorManager.performSync(appCtx)
+                }
+            } catch (_: Throwable) {
+            } finally {
+                try {
+                    pendingResult.finish()
+                } catch (_: Exception) {}
+            }
+        }
+    }
+}
+
 class BootReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
-        if (intent.action == Intent.ACTION_BOOT_COMPLETED ||
-            intent.action == Intent.ACTION_MY_PACKAGE_REPLACED
+        val act = intent.action ?: return
+        if (act == Intent.ACTION_BOOT_COMPLETED ||
+            act == Intent.ACTION_MY_PACKAGE_REPLACED ||
+            act == "android.intent.action.QUICKBOOT_POWERON" ||
+            act == "com.htc.intent.action.QUICKBOOT_POWERON"
         ) {
             MonitorManager.showPersistentNotification(context)
             MonitorManager.schedulePeriodicSync(context)
+            MonitorManager.scheduleBackgroundHeartbeat(context, 15_000L)
             MonitorManager.syncNow(context)
         }
     }

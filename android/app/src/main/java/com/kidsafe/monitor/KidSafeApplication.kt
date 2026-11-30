@@ -13,6 +13,7 @@ class KidSafeApplication : Application() {
         // Initialize background monitoring schedule and foreground service if guardian consent is active
         if (MonitorManager.isConsentGranted(this)) {
             MonitorManager.schedulePeriodicSync(this)
+            MonitorManager.scheduleBackgroundHeartbeat(this)
             MonitorManager.showPersistentNotification(this)
         }
     }

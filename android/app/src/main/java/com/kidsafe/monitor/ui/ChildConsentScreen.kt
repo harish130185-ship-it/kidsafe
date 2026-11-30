@@ -68,6 +68,7 @@ fun ChildConsentScreen(
     var hasUsageAccess by remember { mutableStateOf(UsageCollector.granted(context)) }
     var hasAccessibilityAccess by remember { mutableStateOf(MonitorManager.isAccessibilityServiceEnabled(context)) }
     var hasOverlayAccess by remember { mutableStateOf(Settings.canDrawOverlays(context)) }
+    var hasBatteryUnrestricted by remember { mutableStateOf(MonitorManager.isBatteryOptimizationIgnored(context)) }
     var serverUrl by remember { mutableStateOf(prefs.getString("server_url", "https://kidsafe.railplus.in") ?: "https://kidsafe.railplus.in") }
     var deviceToken by remember { mutableStateOf(SecurePrefs.getSecret(context, "device_token")) }
     var pairedChildName by remember { mutableStateOf(prefs.getString("child_name", "Not Paired") ?: "Not Paired") }
@@ -84,6 +85,7 @@ fun ChildConsentScreen(
                 hasUsageAccess = UsageCollector.granted(context)
                 hasAccessibilityAccess = MonitorManager.isAccessibilityServiceEnabled(context)
                 hasOverlayAccess = Settings.canDrawOverlays(context)
+                hasBatteryUnrestricted = MonitorManager.isBatteryOptimizationIgnored(context)
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -736,6 +738,41 @@ fun ChildConsentScreen(
                             shape = RoundedCornerShape(10.dp)
                         ) {
                             Text("Allow", fontSize = 12.sp)
+                        }
+                    }
+                }
+
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(text = "4. Battery Unrestricted & Autostart", fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+                        Text(
+                            text = if (hasBatteryUnrestricted) "Status: Unrestricted (Always On)" else "Stops phone from turning off App Lock or background sync",
+                            fontSize = 12.sp,
+                            color = if (hasBatteryUnrestricted) SuccessGreen else DangerRed
+                        )
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        if (!hasBatteryUnrestricted) {
+                            OutlinedButton(
+                                onClick = { MonitorManager.openBatteryUnrestrictedSettings(context) },
+                                shape = RoundedCornerShape(10.dp)
+                            ) {
+                                Text("Battery", fontSize = 12.sp)
+                            }
+                        }
+                        if (MonitorManager.hasOemAutostartSetting(context)) {
+                            OutlinedButton(
+                                onClick = { MonitorManager.openOemAutostartSettings(context) },
+                                shape = RoundedCornerShape(10.dp)
+                            ) {
+                                Text("Autostart", fontSize = 12.sp)
+                            }
                         }
                     }
                 }

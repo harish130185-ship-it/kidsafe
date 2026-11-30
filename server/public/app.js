@@ -1710,6 +1710,6 @@ setLanguage(state.lang);
 document.addEventListener('click', (e) => {
   const btn = e.target.closest('a[href*="/download/apk"], a[href*="KidSafe-Monitor.apk"], #downloadApkHeaderBtn');
   if (btn) {
-    showToast('📥 Starting download: KidSafe-Monitor.apk (v1.0.10)... Check your downloads!', 'success');
+    showToast('📥 Starting download: KidSafe-Monitor.apk (v1.0.11)... Check your downloads!', 'success');
   }
 });

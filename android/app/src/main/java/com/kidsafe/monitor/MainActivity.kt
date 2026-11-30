@@ -67,6 +67,7 @@ class MainActivity : ComponentActivity() {
         if (com.kidsafe.monitor.service.MonitorManager.isConsentGranted(this)) {
             com.kidsafe.monitor.service.MonitorManager.showPersistentNotification(this)
             com.kidsafe.monitor.service.MonitorManager.schedulePeriodicSync(this)
+            com.kidsafe.monitor.service.MonitorManager.scheduleBackgroundHeartbeat(this)
         }
 
         setContent {

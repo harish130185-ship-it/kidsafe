@@ -45,15 +45,21 @@
             android:launchMode="singleTask"
             android:theme="@android:style/Theme.Material.Light.NoActionBar" />
 
-        <!-- Boot & App-Update Receiver for persistent background schedule -->
+        <!-- Boot, Alarm & App-Update Receivers for persistent background schedule -->
         <receiver
             android:name=".service.BootReceiver"
             android:exported="false">
             <intent-filter>
                 <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.QUICKBOOT_POWERON" />
+                <action android:name="com.htc.intent.action.QUICKBOOT_POWERON" />
                 <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
             </intent-filter>
         </receiver>
+
+        <receiver
+            android:name=".service.SyncAlarmReceiver"
+            android:exported="false" />
 
         <!-- Device Admin Receiver: Prevents unauthorized tampering/uninstallation -->
         <receiver
@@ -72,13 +78,15 @@
         <service
             android:name=".service.KidSafeMonitoringService"
             android:exported="false"
+            android:stopWithTask="false"
             android:foregroundServiceType="dataSync" />
 
-        <!-- Accessibility Service: Optional real-time App Blocking Overlay when limits are reached -->
+        <!-- Accessibility Service: Real-time App Blocking Overlay when limits or manual Lock apply -->
         <service
             android:name=".service.KidSafeAccessibilityService"
             android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE"
-            android:exported="false">
+            android:exported="true"
+            android:stopWithTask="false">
             <intent-filter>
                 <action android:name="android.accessibilityservice.AccessibilityService" />
             </intent-filter>

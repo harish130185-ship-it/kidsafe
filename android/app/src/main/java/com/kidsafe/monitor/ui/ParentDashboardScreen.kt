@@ -82,6 +82,7 @@ fun ParentDashboardScreen(
     var hasUsageAccess by remember { mutableStateOf(UsageCollector.granted(context)) }
     var hasAccessibilityAccess by remember { mutableStateOf(MonitorManager.isAccessibilityServiceEnabled(context)) }
     var hasOverlayAccess by remember { mutableStateOf(Settings.canDrawOverlays(context)) }
+    var hasBatteryUnrestricted by remember { mutableStateOf(MonitorManager.isBatteryOptimizationIgnored(context)) }
     var hasNotificationPermission by remember {
         mutableStateOf(
             Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
@@ -178,6 +179,7 @@ fun ParentDashboardScreen(
                 hasUsageAccess = UsageCollector.granted(context)
                 hasAccessibilityAccess = MonitorManager.isAccessibilityServiceEnabled(context)
                 hasOverlayAccess = Settings.canDrawOverlays(context)
+                hasBatteryUnrestricted = MonitorManager.isBatteryOptimizationIgnored(context)
                 hasNotificationPermission = Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
                     ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
 
@@ -201,7 +203,7 @@ fun ParentDashboardScreen(
 
     val totalMins = (screenTimeMs / 60000L).toInt()
     val screenTimeText = if (totalMins >= 60) "${totalMins / 60}h ${totalMins % 60}m" else "${totalMins}m"
-    val missingAnyPermission = !hasUsageAccess || !hasAccessibilityAccess || !hasOverlayAccess || !hasNotificationPermission || !isMonitoringActive
+    val missingAnyPermission = !hasUsageAccess || !hasAccessibilityAccess || !hasOverlayAccess || !hasBatteryUnrestricted || !hasNotificationPermission || !isMonitoringActive
 
     if (!setupPromptDismissed && missingAnyPermission) {
         when {
@@ -322,6 +324,48 @@ fun ParentDashboardScreen(
                             colors = ButtonDefaults.buttonColors(containerColor = IndigoPrimary)
                         ) {
                             Text("Yes, Allow Overlay")
+                        }
+                    },
+                    dismissButton = {
+                        OutlinedButton(onClick = { setupPromptDismissed = true }) {
+                            Text("Later")
+                        }
+                    }
+                )
+            }
+            !hasBatteryUnrestricted -> {
+                AlertDialog(
+                    onDismissRequest = { setupPromptDismissed = true },
+                    title = { Text("Keep Protection Always On?", fontWeight = FontWeight.Bold, fontSize = 17.sp) },
+                    text = {
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Text(
+                                text = "Without 'Battery: Unrestricted', your phone kills KidSafe when you close the app — which turns OFF App Lock (Accessibility) automatically and stops background Parent sync.\n\nTap 'Yes, Set Unrestricted' -> Battery (or Battery Saver) -> choose 'Unrestricted' / 'No restrictions'.",
+                                fontSize = 13.sp,
+                                lineHeight = 19.sp
+                            )
+                            TextButton(
+                                onClick = { MonitorManager.openBatteryOptimizationList(context) },
+                                contentPadding = PaddingValues(0.dp)
+                            ) {
+                                Text("Open Battery Optimization List", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = IndigoPrimary)
+                            }
+                            if (MonitorManager.hasOemAutostartSetting(context)) {
+                                TextButton(
+                                    onClick = { MonitorManager.openOemAutostartSettings(context) },
+                                    contentPadding = PaddingValues(0.dp)
+                                ) {
+                                    Text("Enable Autostart (Recommended for Xiaomi/Realme/Vivo)", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = WarningAmber)
+                                }
+                            }
+                        }
+                    },
+                    confirmButton = {
+                        Button(
+                            onClick = { MonitorManager.openBatteryUnrestrictedSettings(context) },
+                            colors = ButtonDefaults.buttonColors(containerColor = IndigoPrimary)
+                        ) {
+                            Text("Yes, Set Unrestricted")
                         }
                     },
                     dismissButton = {
@@ -582,8 +626,9 @@ fun ParentDashboardScreen(
                                 Text(
                                     text = buildString {
                                         append("Usage: ${if (hasUsageAccess) "OK" else "Missing"}")
-                                        append(" • App Lock: ${if (hasAccessibilityAccess) "OK" else "Off"}")
+                                        append(" • Lock: ${if (hasAccessibilityAccess) "OK" else "Off"}")
                                         append(" • Overlay: ${if (hasOverlayAccess) "OK" else "Off"}")
+                                        append(" • Battery: ${if (hasBatteryUnrestricted) "Unrestricted" else "Restricted"}")
                                     },
                                     fontSize = 11.sp,
                                     color = MutedText
