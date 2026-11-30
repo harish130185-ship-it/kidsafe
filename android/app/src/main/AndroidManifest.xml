@@ -81,6 +81,12 @@
             android:stopWithTask="false"
             android:foregroundServiceType="dataSync" />
 
+        <!-- WorkManager SystemForegroundService type declaration for expedited background sync -->
+        <service
+            android:name="androidx.work.impl.foreground.SystemForegroundService"
+            android:foregroundServiceType="dataSync"
+            tools:node="merge" />
+
         <!-- Accessibility Service: Real-time App Blocking Overlay when limits or manual Lock apply -->
         <service
             android:name=".service.KidSafeAccessibilityService"
