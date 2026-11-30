@@ -1024,14 +1024,20 @@ function getMergedLimits(limits) {
 function renderLimitsTab(limits, dailyLimitMinutes, apps) {
   const slider = $('dailyLimitSlider');
   const display = $('dailyLimitValueDisplay');
-  slider.value = dailyLimitMinutes || 120;
-  display.textContent = fmtMinutes(slider.value);
+  if (document.activeElement !== slider) {
+    slider.value = dailyLimitMinutes || 120;
+    display.textContent = fmtMinutes(slider.value);
+  }
 
   slider.oninput = () => {
     display.textContent = fmtMinutes(slider.value);
   };
 
   const container = $('limitsListContainer');
+  // Preserve active input/button interaction during 4-second live dashboard polling
+  if (container.contains(document.activeElement) && container.children.length > 0) {
+    return;
+  }
   container.innerHTML = '';
 
   const mergedLimits = getMergedLimits(limits);
@@ -1066,7 +1072,7 @@ function renderLimitsTab(limits, dailyLimitMinutes, apps) {
         <label style="font-size: 13px; font-weight: 600;">Daily limit:
           <input type="number" min="1" max="720" class="login-input" style="width: 74px; display: inline-block; padding: 4px 8px; margin-left: 6px;" value="${lim.dailyLimitMinutes}" id="limitInput-${lim.package}"> mins
         </label>
-        <button class="btn ${lim.isBlocked ? 'btn-primary' : 'btn-secondary'}" style="font-size: 12px; padding: 6px 12px;" onclick="toggleBlockApp('${lim.package}', ${!lim.isBlocked})">
+        <button class="btn ${lim.isBlocked ? 'btn-primary' : 'btn-secondary'}" style="font-size: 12px; padding: 6px 12px;" onclick="toggleBlockApp('${lim.package}', ${!lim.isBlocked}, this)">
           ${lim.isBlocked ? '🔓 Unlock' : '🔒 Lock Now'}
         </button>
       </div>
@@ -1107,12 +1113,17 @@ $('saveAllLimitsBtn').onclick = async () => {
   }
 };
 
-window.toggleBlockApp = async function(pkg, isBlocked) {
+window.toggleBlockApp = async function(pkg, isBlocked, btnEl) {
   const merged = getMergedLimits(state.dashboardData?.limits || []);
   const target = merged.find(l => l.package === pkg) || { package: pkg, name: pkg, category: 'Other', dailyLimitMinutes: 30 };
   const input = $(`limitInput-${pkg}`);
   const parsed = input ? parseInt(input.value, 10) : target.dailyLimitMinutes;
   const mins = Number.isFinite(parsed) && parsed > 0 ? parsed : target.dailyLimitMinutes;
+  const prevText = btnEl ? btnEl.textContent : '';
+  if (btnEl) {
+    btnEl.disabled = true;
+    btnEl.textContent = 'Saving...';
+  }
   try {
     await api('/api/limits', {
       method: 'POST',
@@ -1126,8 +1137,16 @@ window.toggleBlockApp = async function(pkg, isBlocked) {
       })
     });
     showToast(`${target.name} ${isBlocked ? 'locked — will block on child phone!' : 'unlocked!'}`, 'success');
-    api(dashboardUrl(state.currentChildId)).then(renderDashboard);
+    const fresh = await api(dashboardUrl(state.currentChildId));
+    if (document.activeElement && $('limitsListContainer')?.contains(document.activeElement)) {
+      document.activeElement.blur();
+    }
+    renderDashboard(fresh);
   } catch (err) {
+    if (btnEl) {
+      btnEl.disabled = false;
+      btnEl.textContent = prevText;
+    }
     showToast(err.message || 'Action failed', 'error');
   }
 };
@@ -1691,6 +1710,6 @@ setLanguage(state.lang);
 document.addEventListener('click', (e) => {
   const btn = e.target.closest('a[href*="/download/apk"], a[href*="KidSafe-Monitor.apk"], #downloadApkHeaderBtn');
   if (btn) {
-    showToast('📥 Starting download: KidSafe-Monitor.apk (v1.0.9)... Check your downloads!', 'success');
+    showToast('📥 Starting download: KidSafe-Monitor.apk (v1.0.10)... Check your downloads!', 'success');
   }
 });

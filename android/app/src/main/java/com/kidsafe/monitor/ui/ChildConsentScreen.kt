@@ -1,14 +1,12 @@
 package com.kidsafe.monitor.ui
 
 import android.Manifest
-import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.provider.Settings
-import android.text.TextUtils
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
@@ -41,31 +39,11 @@ import com.kidsafe.monitor.data.local.SecurePrefs
 import com.kidsafe.monitor.data.remote.ApiClient
 import com.kidsafe.monitor.data.remote.ClaimPairingRequest
 import com.kidsafe.monitor.data.remote.PasswordLoginRequest
-import com.kidsafe.monitor.service.KidSafeAccessibilityService
 import com.kidsafe.monitor.service.MonitorManager
 import com.kidsafe.monitor.ui.theme.*
 import kotlinx.coroutines.launch
 import java.security.MessageDigest
 import java.util.UUID
-
-private fun isAccessibilityServiceEnabled(context: Context): Boolean {
-    return try {
-        val enabledServices = Settings.Secure.getString(
-            context.contentResolver,
-            Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES
-        ) ?: return false
-        val expected = ComponentName(context, KidSafeAccessibilityService::class.java)
-        val splitter = TextUtils.SimpleStringSplitter(':')
-        splitter.setString(enabledServices)
-        while (splitter.hasNext()) {
-            val comp = ComponentName.unflattenFromString(splitter.next())
-            if (comp == expected) return true
-        }
-        false
-    } catch (_: Exception) {
-        false
-    }
-}
 
 @Composable
 fun ChildConsentScreen(
@@ -88,7 +66,8 @@ fun ChildConsentScreen(
     // Device Setup State
     var isMonitoringActive by remember { mutableStateOf(MonitorManager.isConsentGranted(context)) }
     var hasUsageAccess by remember { mutableStateOf(UsageCollector.granted(context)) }
-    var hasAccessibilityAccess by remember { mutableStateOf(isAccessibilityServiceEnabled(context)) }
+    var hasAccessibilityAccess by remember { mutableStateOf(MonitorManager.isAccessibilityServiceEnabled(context)) }
+    var hasOverlayAccess by remember { mutableStateOf(Settings.canDrawOverlays(context)) }
     var serverUrl by remember { mutableStateOf(prefs.getString("server_url", "https://kidsafe.railplus.in") ?: "https://kidsafe.railplus.in") }
     var deviceToken by remember { mutableStateOf(SecurePrefs.getSecret(context, "device_token")) }
     var pairedChildName by remember { mutableStateOf(prefs.getString("child_name", "Not Paired") ?: "Not Paired") }
@@ -103,7 +82,8 @@ fun ChildConsentScreen(
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
                 hasUsageAccess = UsageCollector.granted(context)
-                hasAccessibilityAccess = isAccessibilityServiceEnabled(context)
+                hasAccessibilityAccess = MonitorManager.isAccessibilityServiceEnabled(context)
+                hasOverlayAccess = Settings.canDrawOverlays(context)
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -613,11 +593,32 @@ fun ChildConsentScreen(
                 onDismissRequest = { showAccessibilityDisclosureDialog = false },
                 title = { Text("Accessibility Service Disclosure", fontWeight = FontWeight.Bold, fontSize = 17.sp) },
                 text = {
-                    Text(
-                        text = "KidSafe Activity Monitor uses Android's Accessibility Service API (optional) ONLY to detect the currently active app package name (TYPE_WINDOW_STATE_CHANGED) so parent-blocked apps are paused when daily limits or bedtime rules apply.\n\nWindow content retrieval is disabled (canRetrieveWindowContent = false). KidSafe never reads messages, passwords, or keystrokes.",
-                        fontSize = 13.sp,
-                        lineHeight = 19.sp
-                    )
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(
+                            text = "KidSafe Activity Monitor uses Android's Accessibility Service API ONLY to detect the currently active app package name (TYPE_WINDOW_STATE_CHANGED) so parent-blocked apps are paused when daily limits or Lock Now rules apply.\n\nWindow content retrieval is disabled (canRetrieveWindowContent = false). KidSafe never reads messages, passwords, or keystrokes.",
+                            fontSize = 13.sp,
+                            lineHeight = 19.sp
+                        )
+                        Text(
+                            text = "Toggle grayed out ('Restricted setting')? Open App Info below -> top-right menu (⋮) -> Allow restricted settings.",
+                            fontSize = 12.sp,
+                            color = WarningAmber,
+                            fontWeight = FontWeight.Medium
+                        )
+                        TextButton(
+                            onClick = {
+                                context.startActivity(
+                                    Intent(
+                                        Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                                        Uri.parse("package:${context.packageName}")
+                                    ).apply { flags = Intent.FLAG_ACTIVITY_NEW_TASK }
+                                )
+                            },
+                            contentPadding = PaddingValues(0.dp)
+                        ) {
+                            Text("If Grayed Out: Open App Info", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = IndigoPrimary)
+                        }
+                    }
                 },
                 confirmButton = {
                     Button(
@@ -697,6 +698,44 @@ fun ChildConsentScreen(
                             shape = RoundedCornerShape(10.dp)
                         ) {
                             Text("Enable", fontSize = 12.sp)
+                        }
+                    }
+                }
+
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(text = "3. Display Over Other Apps (App Lock)", fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+                        Text(
+                            text = if (hasOverlayAccess) "Status: Granted" else "Recommended so Lock Screen appears over blocked apps",
+                            fontSize = 12.sp,
+                            color = if (hasOverlayAccess) SuccessGreen else MutedText
+                        )
+                    }
+                    if (!hasOverlayAccess) {
+                        OutlinedButton(
+                            onClick = {
+                                try {
+                                    context.startActivity(
+                                        Intent(
+                                            Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                                            Uri.parse("package:${context.packageName}")
+                                        ).apply { flags = Intent.FLAG_ACTIVITY_NEW_TASK }
+                                    )
+                                } catch (_: Exception) {
+                                    context.startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION).apply {
+                                        flags = Intent.FLAG_ACTIVITY_NEW_TASK
+                                    })
+                                }
+                            },
+                            shape = RoundedCornerShape(10.dp)
+                        ) {
+                            Text("Allow", fontSize = 12.sp)
                         }
                     }
                 }

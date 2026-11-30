@@ -4,6 +4,8 @@ import android.accessibilityservice.AccessibilityService
 import android.app.admin.DeviceAdminReceiver
 import android.content.Context
 import android.content.Intent
+import android.os.Handler
+import android.os.Looper
 import android.os.PowerManager
 import android.view.accessibility.AccessibilityEvent
 import android.widget.Toast
@@ -46,6 +48,9 @@ class KidSafeAccessibilityService : AccessibilityService() {
 
     override fun onServiceConnected() {
         super.onServiceConnected()
+        serviceScope.launch {
+            MonitorManager.syncLimitsFromServer(applicationContext)
+        }
         if (monitorJob?.isActive == true) return
         // Watch active foreground app every 10s so overlimit or remote Lock triggers mid-session
         monitorJob = serviceScope.launch {
@@ -53,9 +58,15 @@ class KidSafeAccessibilityService : AccessibilityService() {
                 delay(10_000L)
                 val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
                 val isInteractive = pm?.isInteractive ?: false
-                val pkg = lastForegroundPackage
-                if (isInteractive && pkg.isNotBlank() && !isIgnoredPackage(pkg)) {
-                    checkAndEnforce(pkg)
+                if (isInteractive) {
+                    val limitAge = System.currentTimeMillis() - MonitorManager.lastLimitsSyncAt
+                    if (limitAge >= 15_000L || MonitorManager.shouldSyncRemote(applicationContext)) {
+                        MonitorManager.syncLimitsFromServer(applicationContext)
+                    }
+                    val pkg = lastForegroundPackage
+                    if (pkg.isNotBlank() && !isIgnoredPackage(pkg)) {
+                        checkAndEnforce(pkg)
+                    }
                 }
             }
         }
@@ -64,6 +75,13 @@ class KidSafeAccessibilityService : AccessibilityService() {
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         if (event?.eventType != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) return
         val packageName = event.packageName?.toString() ?: return
+        if (packageName == applicationContext.packageName ||
+            packageName.contains("launcher", ignoreCase = true) ||
+            packageName == "com.miui.home"
+        ) {
+            lastForegroundPackage = ""
+            return
+        }
         if (isIgnoredPackage(packageName)) return
 
         lastForegroundPackage = packageName
@@ -73,9 +91,15 @@ class KidSafeAccessibilityService : AccessibilityService() {
     }
 
     private suspend fun checkAndEnforce(packageName: String) {
-        if (!MonitorManager.isConsentGranted(applicationContext)) return
         val db = AppDatabase.getInstance(applicationContext)
-        val limit = db.activityDao().getAppLimit(packageName) ?: return
+        var limit = db.activityDao().getAppLimit(packageName)
+        if (limit == null && System.currentTimeMillis() - MonitorManager.lastLimitsSyncAt >= 10_000L) {
+            MonitorManager.syncLimitsFromServer(applicationContext)
+            limit = db.activityDao().getAppLimit(packageName)
+        }
+        limit ?: return
+
+        if (!limit.isBlocked && !MonitorManager.isConsentGranted(applicationContext)) return
 
         val prefs = applicationContext.getSharedPreferences("kidsafe_prefs", Context.MODE_PRIVATE)
         val tempUnlockUntil = prefs.getLong("temp_unlock_$packageName", 0L)
@@ -83,7 +107,11 @@ class KidSafeAccessibilityService : AccessibilityService() {
             return
         }
 
-        var usedMs = UsageCollector.getPackageUsageTodayMs(applicationContext, packageName)
+        var usedMs = if (UsageCollector.granted(applicationContext)) {
+            UsageCollector.getPackageUsageTodayMs(applicationContext, packageName)
+        } else {
+            0L
+        }
         if (usedMs == 0L && limit.dailyLimitMinutes > 0) {
             // Fallback to today's cached Room report if UsageStats returned 0 transiently
             try {
@@ -117,16 +145,28 @@ class KidSafeAccessibilityService : AccessibilityService() {
             MonitorManager.syncNow(applicationContext)
         }
 
+        lastForegroundPackage = ""
         withContext(Dispatchers.Main) {
-            val blockIntent = Intent(applicationContext, BlockedAppActivity::class.java).apply {
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
-                putExtra(BlockedAppActivity.EXTRA_PACKAGE, packageName)
-                putExtra(BlockedAppActivity.EXTRA_APP_NAME, limit.appName.ifBlank { packageName })
-                putExtra(BlockedAppActivity.EXTRA_REASON, if (limit.isBlocked) "locked" else "overlimit")
-                putExtra(BlockedAppActivity.EXTRA_USED_MINS, usedMins)
-                putExtra(BlockedAppActivity.EXTRA_LIMIT_MINS, limit.dailyLimitMinutes)
-            }
-            startActivity(blockIntent)
+            performGlobalAction(GLOBAL_ACTION_HOME)
+            Handler(Looper.getMainLooper()).postDelayed({
+                try {
+                    val blockIntent = Intent(applicationContext, BlockedAppActivity::class.java).apply {
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                        putExtra(BlockedAppActivity.EXTRA_PACKAGE, packageName)
+                        putExtra(BlockedAppActivity.EXTRA_APP_NAME, limit.appName.ifBlank { packageName })
+                        putExtra(BlockedAppActivity.EXTRA_REASON, if (limit.isBlocked) "locked" else "overlimit")
+                        putExtra(BlockedAppActivity.EXTRA_USED_MINS, usedMins)
+                        putExtra(BlockedAppActivity.EXTRA_LIMIT_MINS, limit.dailyLimitMinutes)
+                    }
+                    startActivity(blockIntent)
+                } catch (_: Exception) {
+                    Toast.makeText(
+                        applicationContext,
+                        "${limit.appName.ifBlank { packageName }} is locked by Parent",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }
+            }, 120L)
         }
     }
 

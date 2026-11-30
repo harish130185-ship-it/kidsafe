@@ -7,6 +7,7 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
 import android.content.BroadcastReceiver
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
@@ -16,6 +17,8 @@ import android.os.BatteryManager
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
+import android.provider.Settings
+import android.text.TextUtils
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
@@ -46,6 +49,27 @@ object MonitorManager {
     private val syncInFlight = AtomicBoolean(false)
     @Volatile
     internal var lastSyncSuccessAt: Long = 0L
+    @Volatile
+    internal var lastLimitsSyncAt: Long = 0L
+
+    fun isAccessibilityServiceEnabled(context: Context): Boolean {
+        return try {
+            val enabledServices = Settings.Secure.getString(
+                context.contentResolver,
+                Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES
+            ) ?: return false
+            val expected = ComponentName(context, KidSafeAccessibilityService::class.java)
+            val splitter = TextUtils.SimpleStringSplitter(':')
+            splitter.setString(enabledServices)
+            while (splitter.hasNext()) {
+                val comp = ComponentName.unflattenFromString(splitter.next())
+                if (comp == expected) return true
+            }
+            false
+        } catch (_: Exception) {
+            false
+        }
+    }
 
     fun isConsentGranted(context: Context): Boolean {
         return context.getSharedPreferences("kidsafe_prefs", Context.MODE_PRIVATE)
@@ -188,8 +212,46 @@ object MonitorManager {
         }
     }
 
+    suspend fun syncLimitsFromServer(context: Context): Boolean = withContext(Dispatchers.IO) {
+        try {
+            val prefs = context.getSharedPreferences("kidsafe_prefs", Context.MODE_PRIVATE)
+            val rawUrl = prefs.getString("server_url", "https://kidsafe.railplus.in")?.trim()?.trimEnd('/') ?: "https://kidsafe.railplus.in"
+            val serverUrl = if (rawUrl.isBlank()) "https://kidsafe.railplus.in" else rawUrl
+            val deviceToken = SecurePrefs.getSecret(context, "device_token").trim()
+            val childId = prefs.getString("child_id", "")?.trim() ?: ""
+            if (deviceToken.isBlank() || childId.isBlank() || !serverUrl.startsWith("https://")) {
+                return@withContext false
+            }
+
+            val limitsRes = ApiClient.create(serverUrl).fetchLimits("Bearer $deviceToken", childId)
+            if (limitsRes.isSuccessful && limitsRes.body() != null) {
+                val limitsEntities = limitsRes.body()!!.limits.map {
+                    com.kidsafe.monitor.data.local.AppLimitEntity(
+                        packageName = it.packageName,
+                        appName = it.name,
+                        category = it.category,
+                        dailyLimitMinutes = it.dailyLimitMinutes,
+                        isBlocked = it.isBlocked
+                    )
+                }
+                AppDatabase.getInstance(context).activityDao().saveAppLimits(limitsEntities)
+                lastLimitsSyncAt = System.currentTimeMillis()
+                true
+            } else {
+                false
+            }
+        } catch (_: Exception) {
+            false
+        }
+    }
+
     suspend fun performSync(context: Context): SyncOutcome = withContext(Dispatchers.IO) {
-        if (!isConsentGranted(context) || !UsageCollector.granted(context)) {
+        val consent = isConsentGranted(context)
+        val usageGranted = UsageCollector.granted(context)
+        if (!consent || !usageGranted) {
+            if (consent || isAccessibilityServiceEnabled(context)) {
+                syncLimitsFromServer(context)
+            }
             return@withContext SyncOutcome.SUCCESS
         }
         if (!syncInFlight.compareAndSet(false, true)) {
@@ -321,19 +383,7 @@ object MonitorManager {
                 lastSyncSuccessAt = System.currentTimeMillis()
 
                 // Fetch updated limits from backend
-                val limitsRes = api.fetchLimits("Bearer $deviceToken", childId)
-                if (limitsRes.isSuccessful && limitsRes.body() != null) {
-                    val limitsEntities = limitsRes.body()!!.limits.map {
-                        com.kidsafe.monitor.data.local.AppLimitEntity(
-                            packageName = it.packageName,
-                            appName = it.name,
-                            category = it.category,
-                            dailyLimitMinutes = it.dailyLimitMinutes,
-                            isBlocked = it.isBlocked
-                        )
-                    }
-                    db.activityDao().saveAppLimits(limitsEntities)
-                }
+                syncLimitsFromServer(context)
             }
 
             SyncOutcome.SUCCESS
