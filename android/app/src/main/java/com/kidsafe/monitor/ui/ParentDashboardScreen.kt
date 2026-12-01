@@ -784,7 +784,12 @@ fun ParentDashboardScreen(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
+                    Row(
+                        modifier = Modifier
+                            .weight(1f)
+                            .padding(end = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
                         Box(
                             modifier = Modifier
                                 .size(46.dp)
@@ -800,16 +805,18 @@ fun ParentDashboardScreen(
                             )
                         }
                         Spacer(modifier = Modifier.width(12.dp))
-                        Column {
+                        Column(modifier = Modifier.weight(1f)) {
                             Text(
                                 text = if (childAge in 3..18) "$childName's Phone • Age $childAge" else "$childName's Phone",
                                 fontWeight = FontWeight.Bold,
-                                fontSize = 15.sp
+                                fontSize = 15.sp,
+                                maxLines = 2
                             )
                             Text(
                                 text = "${Build.MANUFACTURER} ${Build.MODEL} • 🔋 $batteryLevel%",
                                 fontSize = 12.sp,
-                                color = MutedText
+                                color = MutedText,
+                                maxLines = 1
                             )
                         }
                     }
@@ -821,9 +828,11 @@ fun ParentDashboardScreen(
                         Text(
                             text = "Supervised",
                             color = SuccessGreen,
-                            fontSize = 12.sp,
+                            fontSize = 11.sp,
                             fontWeight = FontWeight.Bold,
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                            maxLines = 1,
+                            softWrap = false,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
                         )
                     }
                 }
