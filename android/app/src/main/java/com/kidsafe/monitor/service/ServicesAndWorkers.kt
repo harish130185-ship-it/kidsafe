@@ -33,6 +33,7 @@ import com.kidsafe.monitor.data.local.DailyReportEntity
 import com.kidsafe.monitor.data.local.SecurePrefs
 import com.kidsafe.monitor.data.local.TimelineEventEntity
 import com.kidsafe.monitor.data.remote.*
+import java.security.MessageDigest
 import java.util.UUID
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -152,6 +153,65 @@ object MonitorManager {
         }
     }
 
+    fun suggestedDailyLimitForAge(age: Int): Int {
+        return when {
+            age <= 7 -> 60
+            age <= 12 -> 120
+            else -> 180
+        }
+    }
+
+    fun sha256(text: String): String {
+        val md = MessageDigest.getInstance("SHA-256")
+        return md.digest(text.toByteArray(Charsets.UTF_8)).joinToString("") { "%02x".format(it) }
+    }
+
+    private fun getOrCreateAppGuid(context: Context): String {
+        val prefs = context.getSharedPreferences("kidsafe_prefs", Context.MODE_PRIVATE)
+        var appGuid = prefs.getString("app_guid", null)
+        if (appGuid == null) {
+            appGuid = UUID.randomUUID().toString()
+            prefs.edit().putString("app_guid", appGuid).apply()
+        }
+        return appGuid
+    }
+
+    private fun getCurrentBatteryPercent(context: Context): Int? {
+        val bm = context.getSystemService(Context.BATTERY_SERVICE) as? BatteryManager
+        val bat = bm?.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY) ?: -1
+        return if (bat in 1..100) bat else null
+    }
+
+    private fun persistLinkedChild(
+        context: Context,
+        cleanUrl: String,
+        body: ClaimPairingResponse
+    ): Pair<Boolean, String> {
+        val token = body.deviceToken?.trim().orEmpty()
+        val cId = body.childId?.trim().orEmpty()
+        val cName = body.childName?.trim().orEmpty().ifBlank { "Child" }
+        val cAge = body.childAge ?: 0
+        if (token.isBlank() || cId.isBlank()) {
+            return Pair(false, "Invalid pairing response from server")
+        }
+
+        val prefs = context.getSharedPreferences("kidsafe_prefs", Context.MODE_PRIVATE)
+        val editor = prefs.edit()
+            .putString("server_url", cleanUrl)
+            .putString("child_id", cId)
+            .putString("child_name", cName)
+            .putString("device_mode", "child")
+            .putBoolean("device_revoked", false)
+        if (cAge in 3..18) {
+            editor.putInt("child_age", cAge)
+        }
+        editor.apply()
+
+        SecurePrefs.putSecret(context, "device_token", token)
+        syncNow(context)
+        return Pair(true, "Linked with $cName!")
+    }
+
     suspend fun claimPairingCode(
         context: Context,
         rawServerUrl: String,
@@ -159,7 +219,7 @@ object MonitorManager {
     ): Pair<Boolean, String> = withContext(Dispatchers.IO) {
         val code = pairingCode.trim()
         if (code.length < 4) {
-            return@withContext Pair(false, "Please enter a valid 6-digit pairing code")
+            return@withContext Pair(false, "Please enter a valid pairing code")
         }
         val cleanUrl = rawServerUrl.trim().trimEnd('/').ifBlank { "https://kidsafe.railplus.in" }
         if (!cleanUrl.startsWith("https://")) {
@@ -167,49 +227,63 @@ object MonitorManager {
         }
 
         try {
-            val prefs = context.getSharedPreferences("kidsafe_prefs", Context.MODE_PRIVATE)
-            var appGuid = prefs.getString("app_guid", null)
-            if (appGuid == null) {
-                appGuid = UUID.randomUUID().toString()
-                prefs.edit().putString("app_guid", appGuid).apply()
-            }
-
-            val bm = context.getSystemService(Context.BATTERY_SERVICE) as? BatteryManager
-            val bat = bm?.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY) ?: -1
-            val batteryLevel = if (bat in 1..100) bat else null
-
             val resp = ApiClient.create(cleanUrl).claimPairing(
                 ClaimPairingRequest(
                     pairingCode = code,
                     deviceName = "${Build.MANUFACTURER} ${Build.MODEL}",
                     deviceModel = Build.MODEL,
                     androidVersion = Build.VERSION.RELEASE,
-                    appGuid = appGuid,
-                    batteryLevel = batteryLevel
+                    appGuid = getOrCreateAppGuid(context),
+                    batteryLevel = getCurrentBatteryPercent(context)
                 )
             )
-
             if (resp.isSuccessful && resp.body()?.ok == true) {
-                val body = resp.body()!!
-                val token = body.deviceToken?.trim().orEmpty()
-                val cId = body.childId?.trim().orEmpty()
-                val cName = body.childName?.trim().orEmpty().ifBlank { "Child" }
-
-                if (token.isBlank() || cId.isBlank()) {
-                    return@withContext Pair(false, "Invalid pairing response from server")
-                }
-
-                prefs.edit()
-                    .putString("server_url", cleanUrl)
-                    .putString("child_id", cId)
-                    .putString("child_name", cName)
-                    .putBoolean("device_revoked", false)
-                    .apply()
-                SecurePrefs.putSecret(context, "device_token", token)
-                syncNow(context)
-                Pair(true, "Linked with $cName!")
+                persistLinkedChild(context, cleanUrl, resp.body()!!)
             } else {
                 Pair(false, resp.body()?.error ?: "Invalid or expired pairing code")
+            }
+        } catch (e: Exception) {
+            Pair(false, "Connection failed: ${e.message ?: "Network error"}")
+        }
+    }
+
+    suspend fun linkDeviceDirectly(
+        context: Context,
+        rawServerUrl: String,
+        parentSessionToken: String,
+        childId: String? = null,
+        childName: String? = null,
+        childAge: Int? = null,
+        dailyLimitMinutes: Int? = null
+    ): Pair<Boolean, String> = withContext(Dispatchers.IO) {
+        val cleanUrl = rawServerUrl.trim().trimEnd('/').ifBlank { "https://kidsafe.railplus.in" }
+        if (!cleanUrl.startsWith("https://")) {
+            return@withContext Pair(false, "Server URL must use HTTPS (https://...)")
+        }
+        val authToken = parentSessionToken.trim()
+        if (authToken.isBlank()) {
+            return@withContext Pair(false, "Parent sign-in required")
+        }
+
+        try {
+            val resp = ApiClient.create(cleanUrl).linkDirect(
+                "Bearer $authToken",
+                DirectLinkRequest(
+                    childId = childId,
+                    childName = childName?.trim(),
+                    childAge = childAge,
+                    dailyLimitMinutes = dailyLimitMinutes,
+                    deviceName = "${Build.MANUFACTURER} ${Build.MODEL}",
+                    deviceModel = Build.MODEL,
+                    androidVersion = Build.VERSION.RELEASE,
+                    appGuid = getOrCreateAppGuid(context),
+                    batteryLevel = getCurrentBatteryPercent(context)
+                )
+            )
+            if (resp.isSuccessful && resp.body()?.ok == true) {
+                persistLinkedChild(context, cleanUrl, resp.body()!!)
+            } else {
+                Pair(false, resp.body()?.error ?: "Unable to link child device (${resp.code()})")
             }
         } catch (e: Exception) {
             Pair(false, "Connection failed: ${e.message ?: "Network error"}")

@@ -68,7 +68,27 @@ data class ClaimPairingResponse(
     @SerializedName("deviceToken") val deviceToken: String?,
     @SerializedName("childId") val childId: String?,
     @SerializedName("childName") val childName: String?,
+    @SerializedName("childAge") val childAge: Int? = null,
+    @SerializedName("dailyLimitMinutes") val dailyLimitMinutes: Int? = null,
     @SerializedName("error") val error: String?
+)
+
+data class DirectLinkRequest(
+    @SerializedName("childId") val childId: String? = null,
+    @SerializedName("childName") val childName: String? = null,
+    @SerializedName("childAge") val childAge: Int? = null,
+    @SerializedName("dailyLimitMinutes") val dailyLimitMinutes: Int? = null,
+    @SerializedName("deviceName") val deviceName: String,
+    @SerializedName("deviceModel") val deviceModel: String,
+    @SerializedName("androidVersion") val androidVersion: String,
+    @SerializedName("appGuid") val appGuid: String,
+    @SerializedName("batteryLevel") val batteryLevel: Int? = null
+)
+
+data class ParentProfileDto(
+    @SerializedName("id") val id: String = "",
+    @SerializedName("name") val name: String = "",
+    @SerializedName("email") val email: String = ""
 )
 
 data class PasswordLoginRequest(
@@ -76,9 +96,59 @@ data class PasswordLoginRequest(
     @SerializedName("password") val password: String
 )
 
+data class RegisterRequest(
+    @SerializedName("name") val name: String,
+    @SerializedName("email") val email: String,
+    @SerializedName("password") val password: String
+)
+
 data class PasswordLoginResponse(
     @SerializedName("ok") val ok: Boolean,
     @SerializedName("token") val token: String? = null,
+    @SerializedName("parent") val parent: ParentProfileDto? = null,
+    @SerializedName("message") val message: String? = null,
+    @SerializedName("error") val error: String? = null
+)
+
+data class ChildDto(
+    @SerializedName("id") val id: String = "",
+    @SerializedName("name") val name: String = "Child",
+    @SerializedName("age") val age: Int = 10,
+    @SerializedName("deviceName") val deviceName: String? = null,
+    @SerializedName("deviceModel") val deviceModel: String? = null,
+    @SerializedName("batteryLevel") val batteryLevel: Int? = null,
+    @SerializedName("isOnline") val isOnline: Boolean = false,
+    @SerializedName("lastSyncAt") val lastSyncAt: Long = 0L,
+    @SerializedName("dailyLimitMinutes") val dailyLimitMinutes: Int = 120
+)
+
+data class ChildrenResponse(
+    @SerializedName("children") val children: List<ChildDto> = emptyList()
+)
+
+data class UpsertChildRequest(
+    @SerializedName("id") val id: String? = null,
+    @SerializedName("name") val name: String,
+    @SerializedName("age") val age: Int,
+    @SerializedName("dailyLimitMinutes") val dailyLimitMinutes: Int
+)
+
+data class UpsertChildResponse(
+    @SerializedName("ok") val ok: Boolean = false,
+    @SerializedName("child") val child: ChildDto? = null,
+    @SerializedName("availableChildren") val availableChildren: List<ChildDto> = emptyList(),
+    @SerializedName("error") val error: String? = null
+)
+
+data class GeneratePairingRequest(
+    @SerializedName("childId") val childId: String
+)
+
+data class GeneratePairingResponse(
+    @SerializedName("ok") val ok: Boolean = false,
+    @SerializedName("pairingCode") val pairingCode: String? = null,
+    @SerializedName("childId") val childId: String? = null,
+    @SerializedName("childName") val childName: String? = null,
     @SerializedName("error") val error: String? = null
 )
 
@@ -121,10 +191,38 @@ interface KidSafeApiService {
         @Body request: ClaimPairingRequest
     ): Response<ClaimPairingResponse>
 
+    @POST("api/pairing/link-direct")
+    suspend fun linkDirect(
+        @Header("Authorization") bearerToken: String,
+        @Body request: DirectLinkRequest
+    ): Response<ClaimPairingResponse>
+
+    @POST("api/pairing/generate")
+    suspend fun generatePairingCode(
+        @Header("Authorization") bearerToken: String,
+        @Body request: GeneratePairingRequest
+    ): Response<GeneratePairingResponse>
+
     @POST("api/auth/password-login")
     suspend fun loginWithPassword(
         @Body request: PasswordLoginRequest
     ): Response<PasswordLoginResponse>
+
+    @POST("api/auth/register")
+    suspend fun registerParent(
+        @Body request: RegisterRequest
+    ): Response<PasswordLoginResponse>
+
+    @GET("api/children")
+    suspend fun fetchChildren(
+        @Header("Authorization") bearerToken: String
+    ): Response<ChildrenResponse>
+
+    @POST("api/children")
+    suspend fun upsertChild(
+        @Header("Authorization") bearerToken: String,
+        @Body request: UpsertChildRequest
+    ): Response<UpsertChildResponse>
 
     @GET("api/app-version")
     suspend fun checkAppVersion(): Response<AppVersionResponse>

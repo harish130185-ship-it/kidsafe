@@ -47,7 +47,8 @@ import java.util.UUID
 
 @Composable
 fun ChildConsentScreen(
-    onNavigateHome: () -> Unit = {}
+    onNavigateHome: () -> Unit = {},
+    onSwitchMode: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val prefs = remember { context.getSharedPreferences("kidsafe_prefs", Context.MODE_PRIVATE) }
@@ -801,6 +802,19 @@ fun ChildConsentScreen(
                     color = if (isMonitoringActive) SuccessGreen else DangerRed
                 )
             }
+        }
+
+        OutlinedButton(
+            onClick = {
+                prefs.edit().remove("device_mode").apply()
+                onSwitchMode()
+            },
+            shape = RoundedCornerShape(12.dp),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Icon(Icons.Default.SwapHoriz, contentDescription = null, modifier = Modifier.size(18.dp), tint = IndigoPrimary)
+            Spacer(modifier = Modifier.width(8.dp))
+            Text("Switch Device Role (Parent / Child Setup)", fontWeight = FontWeight.SemiBold, color = IndigoPrimary)
         }
     }
 }

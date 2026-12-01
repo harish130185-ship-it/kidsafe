@@ -40,6 +40,7 @@ class AndroidBridge(private val onExit: () -> Unit) {
 fun ParentPortalScreen(
     serverUrl: String,
     sessionToken: String,
+    selectedChildId: String? = null,
     onExitKidMode: () -> Unit
 ) {
     var webViewInstance by remember { mutableStateOf<WebView?>(null) }
@@ -126,10 +127,11 @@ fun ParentPortalScreen(
         ) {
             val tokenParam = sessionToken.trim()
             val baseUrl = if (serverUrl.startsWith("https://")) serverUrl.trimEnd('/') else "https://kidsafe.railplus.in"
+            val childQuery = selectedChildId?.trim()?.takeIf { it.isNotBlank() }?.let { "&childId=${android.net.Uri.encode(it)}" } ?: ""
             val targetUrl = if (tokenParam.isNotBlank()) {
-                "$baseUrl/?portal=android&token=${android.net.Uri.encode(tokenParam)}"
+                "$baseUrl/?portal=android&token=${android.net.Uri.encode(tokenParam)}$childQuery"
             } else {
-                "$baseUrl/?portal=android"
+                "$baseUrl/?portal=android$childQuery"
             }
 
             AndroidView(
@@ -146,7 +148,7 @@ fun ParentPortalScreen(
                         settings.useWideViewPort = true
                         settings.loadWithOverviewMode = true
                         settings.cacheMode = WebSettings.LOAD_DEFAULT
-                        settings.userAgentString = "${settings.userAgentString} KidSafeAndroidApp/1.0.15"
+                        settings.userAgentString = "${settings.userAgentString} KidSafeAndroidApp/1.1.0"
 
                         addJavascriptInterface(AndroidBridge(onExitKidMode), "AndroidBridge")
 

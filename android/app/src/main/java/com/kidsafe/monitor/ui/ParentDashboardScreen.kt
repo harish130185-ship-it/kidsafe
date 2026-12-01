@@ -69,6 +69,7 @@ fun ParentDashboardScreen(
     val coroutineScope = rememberCoroutineScope()
     val prefs = remember { context.getSharedPreferences("kidsafe_prefs", Context.MODE_PRIVATE) }
     var childName by remember { mutableStateOf(prefs.getString("child_name", "Child") ?: "Child") }
+    var childAge by remember { mutableStateOf(prefs.getInt("child_age", 0)) }
     var isPaired by remember { mutableStateOf(MonitorManager.isDeviceConnected(context)) }
     var isDeviceRevoked by remember { mutableStateOf(MonitorManager.isDeviceRevoked(context)) }
     var quickPairingCode by remember { mutableStateOf("") }
@@ -206,6 +207,7 @@ fun ParentDashboardScreen(
                 isPaired = MonitorManager.isDeviceConnected(context)
                 isDeviceRevoked = MonitorManager.isDeviceRevoked(context)
                 childName = prefs.getString("child_name", "Child") ?: "Child"
+                childAge = prefs.getInt("child_age", 0)
 
                 val acceptedPrompt = prefs.getBoolean("user_accepted_setup_prompt", false)
                 if ((acceptedPrompt || hasAccessibilityAccess || isPaired) && hasUsageAccess && !MonitorManager.isConsentGranted(context)) {
@@ -424,6 +426,7 @@ fun ParentDashboardScreen(
                                                     isPaired = true
                                                     isDeviceRevoked = false
                                                     childName = prefs.getString("child_name", "Child") ?: "Child"
+                                                    childAge = prefs.getInt("child_age", 0)
                                                 }
                                             }
                                         },
@@ -633,12 +636,7 @@ fun ParentDashboardScreen(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Column {
-                    Text(
-                        text = "KidSafe Activity Monitor",
-                        fontSize = 20.sp,
-                        fontWeight = FontWeight.Bold,
-                        color = MaterialTheme.colorScheme.onBackground
-                    )
+                    KidSafeBrandLogo(fontSize = 22.sp)
                     Text(
                         text = "This Device: ${Build.MODEL} • App v$currentVersionName",
                         fontSize = 12.sp,
@@ -804,7 +802,7 @@ fun ParentDashboardScreen(
                         Spacer(modifier = Modifier.width(12.dp))
                         Column {
                             Text(
-                                text = "$childName's Phone",
+                                text = if (childAge in 3..18) "$childName's Phone • Age $childAge" else "$childName's Phone",
                                 fontWeight = FontWeight.Bold,
                                 fontSize = 15.sp
                             )

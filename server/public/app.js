@@ -649,6 +649,8 @@ function renderDashboard(data) {
     renderChildSwitcher([], null);
     $('childAvatarLarge').textContent = '+';
     $('childNameHeader').textContent = 'No Child Connected';
+    if ($('childAgeBadge')) $('childAgeBadge').style.display = 'none';
+    if ($('editChildAgeBtn')) $('editChildAgeBtn').style.display = 'none';
     $('deviceModelText').textContent = 'Please pair your child’s Android phone';
     $('deviceBatteryText').textContent = '🔋 --%';
     $('deviceLastSyncText').textContent = 'No device paired yet';
@@ -690,6 +692,21 @@ function renderDashboard(data) {
   renderChildSwitcher(state.children, child.id);
   $('childAvatarLarge').textContent = child.name.charAt(0);
   $('childNameHeader').textContent = child.name;
+  const ageVal = Math.min(18, Math.max(3, parseInt(child.age, 10) || 10));
+  if ($('childAgeBadge')) {
+    $('childAgeBadge').textContent = `Age ${ageVal} yrs`;
+    $('childAgeBadge').style.display = 'inline-flex';
+  }
+  if ($('editChildAgeBtn')) {
+    $('editChildAgeBtn').style.display = 'inline-flex';
+    $('editChildAgeBtn').onclick = () => {
+      $('editChildNameInput').value = child.name || '';
+      $('editChildAgeInput').value = ageVal;
+      $('editChildLimitInput').value = child.dailyLimitMinutes || (ageVal <= 7 ? 60 : ageVal <= 12 ? 120 : 180);
+      updateEditAgeAdvice(ageVal);
+      openModal('editChildModal');
+    };
+  }
   $('deviceModelText').textContent = child.deviceModel || child.deviceName || 'Android Device';
 
   const validBat = (child.batteryLevel && Number(child.batteryLevel) > 0 && Number(child.batteryLevel) <= 100) ? `${child.batteryLevel}%` : null;
@@ -1557,6 +1574,54 @@ if ($('reconnectSelectedBtn')) {
   };
 }
 
+if ($('pairingChildAgeInput')) {
+  $('pairingChildAgeInput').oninput = () => {
+    const a = Math.min(18, Math.max(3, parseInt($('pairingChildAgeInput').value, 10) || 10));
+    const rec = a <= 7 ? 60 : (a <= 12 ? 120 : 180);
+    if ($('pairingChildLimitInput')) $('pairingChildLimitInput').value = String(rec);
+    if ($('pairingAgeHint')) $('pairingAgeHint').textContent = `(Suggested: ${rec / 60}h)`;
+  };
+}
+
+function updateEditAgeAdvice(rawAge) {
+  const a = Math.min(18, Math.max(3, parseInt(rawAge, 10) || 10));
+  const rec = a <= 7 ? 60 : (a <= 12 ? 120 : 180);
+  if ($('editChildAgeAdvice')) {
+    $('editChildAgeAdvice').textContent = `Recommended daily screen limit for Age ${a}: ${rec} mins (${rec / 60}h)`;
+  }
+  return rec;
+}
+
+if ($('editChildAgeInput')) {
+  $('editChildAgeInput').oninput = () => {
+    const rec = updateEditAgeAdvice($('editChildAgeInput').value);
+    if ($('editChildLimitInput')) $('editChildLimitInput').value = rec;
+  };
+}
+
+if ($('saveEditChildBtn')) {
+  $('saveEditChildBtn').onclick = async () => {
+    const name = ($('editChildNameInput')?.value || '').trim();
+    const age = Math.min(18, Math.max(3, parseInt($('editChildAgeInput')?.value, 10) || 10));
+    const dailyLimitMinutes = Math.max(15, parseInt($('editChildLimitInput')?.value, 10) || 120);
+    if (!name) {
+      showToast('Please enter child name', 'error');
+      return;
+    }
+    try {
+      await api('/api/children', {
+        method: 'POST',
+        body: JSON.stringify({ id: state.currentChildId, name, age, dailyLimitMinutes })
+      });
+      closeModal('editChildModal');
+      showToast(`Updated ${name} (Age ${age}, ${dailyLimitMinutes}m/day)`, 'success');
+      await initDashboard();
+    } catch (err) {
+      showToast(err.message || 'Failed to update child profile', 'error');
+    }
+  };
+}
+
 // 1. Save Profile Only (Pair Later)
 if ($('saveChildOnlyBtn')) {
   $('saveChildOnlyBtn').onclick = async () => {
@@ -1768,6 +1833,10 @@ if ($('restoreDbFileInput')) {
 // Check if running inside Android APK Parent Portal
 const urlParams = new URLSearchParams(window.location.search);
 const isAndroidPortal = urlParams.get('portal') === 'android' || Boolean(window.AndroidBridge);
+const childIdParam = urlParams.get('childId');
+if (childIdParam) {
+  state.currentChildId = childIdParam;
+}
 const tokenParam = urlParams.get('token') || urlParams.get('sessionToken') || sessionStorage.getItem('kidsafe_session');
 
 if (isAndroidPortal) {
@@ -1811,6 +1880,6 @@ setLanguage(state.lang);
 document.addEventListener('click', (e) => {
   const btn = e.target.closest('a[href*="/download/apk"], a[href*="KidSafe-Monitor.apk"], #downloadApkHeaderBtn');
   if (btn) {
-    showToast('📥 Starting download: KidSafe-Monitor.apk (v1.0.15)... Check your downloads!', 'success');
+    showToast('📥 Starting download: KidSafe-Monitor.apk (v1.1.0)... Check your downloads!', 'success');
   }
 });

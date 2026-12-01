@@ -411,11 +411,11 @@ async function requestHandler(req, res) {
     if (req.method === 'GET' && (pathname === '/api/app-version' || pathname === '/api/version')) {
       const versionInfo = {
         ok: true,
-        versionName: process.env.LATEST_APP_VERSION || '1.0.15',
-        versionCode: parseInt(process.env.LATEST_VERSION_CODE || '16', 10),
+        versionName: process.env.LATEST_APP_VERSION || '1.1.0',
+        versionCode: parseInt(process.env.LATEST_VERSION_CODE || '17', 10),
         downloadUrl: '/download/apk',
-        releaseNotes: 'KidSafe Monitor update adding 1-click Reconnect existing child device flow across Web & Android',
-        publishedAt: '2026-11-30T17:15:00Z'
+        releaseNotes: 'KidSafe Monitor UI/UX upgrade with Role Selection, Email/Password Login & Sign Up, Native Parent Child Selection, and Age-based Limits',
+        publishedAt: '2026-12-01T15:00:00Z'
       };
       return respond(res, 200, versionInfo);
     }
@@ -872,6 +872,68 @@ async function requestHandler(req, res) {
       });
     }
 
+function clampChildAge(rawAge) {
+  const n = parseInt(rawAge, 10);
+  if (!Number.isFinite(n)) return 10;
+  return Math.min(18, Math.max(3, n));
+}
+
+function suggestedDailyLimitForAge(age) {
+  if (age <= 7) return 60;
+  if (age <= 12) return 120;
+  return 180;
+}
+
+async function attachDeviceToChild({ child, parentId, body }) {
+  const deviceToken = crypto.randomBytes(32).toString('hex');
+  const deviceId = `dev-${Date.now()}`;
+  const parsedBattery = Number(body.batteryLevel);
+  const initialBattery = (!isNaN(parsedBattery) && parsedBattery > 0 && parsedBattery <= 100) ? parsedBattery : null;
+
+  await dbStore.revokeDevicesForChild(child.id);
+
+  const newDevice = await dbStore.upsertDevice({
+    id: deviceId,
+    childId: child.id,
+    parentId,
+    deviceName: body.deviceName || 'Android Device',
+    deviceModel: body.deviceModel || 'Android Phone',
+    androidVersion: body.androidVersion || 'Android 14',
+    appGuid: body.appGuid || crypto.randomUUID(),
+    token: deviceToken,
+    pairedAt: Date.now(),
+    lastSyncAt: Date.now(),
+    batteryLevel: initialBattery,
+    isOnline: true,
+    isRevoked: false
+  });
+
+  await dbStore.upsertChild({
+    ...child,
+    deviceName: newDevice.deviceName,
+    deviceModel: newDevice.deviceModel,
+    isOnline: true,
+    lastSyncAt: Date.now(),
+    batteryLevel: initialBattery !== null ? initialBattery : child.batteryLevel
+  });
+
+  await dbStore.addAuditLog({
+    id: `audit-${Date.now()}`,
+    type: 'device_paired',
+    title: 'New Device Paired',
+    details: `${newDevice.deviceName} (${newDevice.deviceModel}) was successfully paired to ${child.name}.`,
+    timestamp: Date.now()
+  });
+
+  broadcastEvent('device_paired', {
+    childId: child.id,
+    childName: child.name,
+    device: { id: newDevice.id, childId: newDevice.childId, deviceName: newDevice.deviceName, deviceModel: newDevice.deviceModel }
+  });
+
+  return { newDevice, deviceToken };
+}
+
     // 9. PAIRING: Child Android App Claims Pairing Code
     if (req.method === 'POST' && pathname === '/api/pairing/claim') {
       const body = JSON.parse(await read(req));
@@ -893,66 +955,98 @@ async function requestHandler(req, res) {
         return respond(res, 400, { error: 'This pairing code has expired. Please generate a new one on the parent dashboard.' });
       }
 
-      const deviceToken = crypto.randomBytes(32).toString('hex');
-      const deviceId = `dev-${Date.now()}`;
-      const parsedBattery = Number(body.batteryLevel);
-      const initialBattery = (!isNaN(parsedBattery) && parsedBattery > 0 && parsedBattery <= 100) ? parsedBattery : null;
-
-      // Replace prior active devices for this child so reconnect never leaves duplicate device cards
-      await dbStore.revokeDevicesForChild(session.childId);
-
-      const newDevice = await dbStore.upsertDevice({
-        id: deviceId,
-        childId: session.childId,
-        parentId: session.parentId,
-        deviceName: body.deviceName || 'Android Device',
-        deviceModel: body.deviceModel || 'Android Phone',
-        androidVersion: body.androidVersion || 'Android 14',
-        appGuid: body.appGuid || crypto.randomUUID(),
-        token: deviceToken,
-        pairedAt: Date.now(),
-        lastSyncAt: Date.now(),
-        batteryLevel: initialBattery,
-        isOnline: true,
-        isRevoked: false
-      });
-
       const child = await dbStore.getChildById(session.childId);
-      if (child) {
-        await dbStore.upsertChild({
-          ...child,
-          deviceName: newDevice.deviceName,
-          deviceModel: newDevice.deviceModel,
-          isOnline: true,
-          lastSyncAt: Date.now(),
-          batteryLevel: initialBattery !== null ? initialBattery : child.batteryLevel
-        });
+      if (!child) {
+        return respond(res, 404, { error: 'Child profile not found for this pairing code.' });
       }
+
+      const { newDevice, deviceToken } = await attachDeviceToChild({
+        child,
+        parentId: session.parentId,
+        body
+      });
 
       session.status = 'consumed';
       session.consumedAt = Date.now();
-      session.deviceId = deviceId;
+      session.deviceId = newDevice.id;
       await dbStore.updatePairingSession(session);
-
-      await dbStore.addAuditLog({
-        id: `audit-${Date.now()}`,
-        type: 'device_paired',
-        title: 'New Device Paired',
-        details: `${newDevice.deviceName} (${newDevice.deviceModel}) was successfully paired to ${session.childName}.`,
-        timestamp: Date.now()
-      });
-
-      broadcastEvent('device_paired', {
-        childId: session.childId,
-        childName: session.childName,
-        device: { id: newDevice.id, childId: newDevice.childId, deviceName: newDevice.deviceName, deviceModel: newDevice.deviceModel }
-      });
 
       return respond(res, 200, {
         ok: true,
         message: 'Device successfully paired to KidSafe!',
-        childId: session.childId,
-        childName: child?.name || session.childName,
+        childId: child.id,
+        childName: child.name,
+        childAge: child.age,
+        dailyLimitMinutes: child.dailyLimitMinutes,
+        deviceToken,
+        serverTime: Date.now()
+      });
+    }
+
+    // 9b. PAIRING: Direct Parent-Authenticated Child Linking (from KidSafe Mobile App)
+    if (req.method === 'POST' && pathname === '/api/pairing/link-direct') {
+      const parent = await getSessionParent(req);
+      if (!parent) return respond(res, 401, { error: 'Please sign in as parent to link this device' });
+
+      const body = JSON.parse(await read(req));
+      let child = body.childId ? await dbStore.getChildById(body.childId) : null;
+      if (child && child.parentId !== parent.id) {
+        return respond(res, 403, { error: 'Access denied for this child profile' });
+      }
+
+      if (!child) {
+        const cleanName = String(body.childName || '').trim();
+        if (!cleanName) {
+          return respond(res, 400, { error: 'Please select an existing child or enter child name' });
+        }
+        const validAge = clampChildAge(body.childAge);
+        const rawLimit = parseInt(body.dailyLimitMinutes, 10);
+        const dailyLimitMinutes = Number.isFinite(rawLimit) && rawLimit > 0 ? rawLimit : suggestedDailyLimitForAge(validAge);
+        child = await dbStore.upsertChild({
+          id: `child-${Date.now()}`,
+          parentId: parent.id,
+          name: cleanName,
+          age: validAge,
+          avatar: cleanName.toLowerCase().replace(/[^a-z]/g, '') || 'default',
+          deviceName: body.deviceName || 'Android Device',
+          deviceModel: body.deviceModel || 'Android Phone',
+          batteryLevel: null,
+          isOnline: true,
+          lastSyncAt: Date.now(),
+          dailyLimitMinutes,
+          createdAt: Date.now()
+        });
+      } else if (
+        (body.childAge !== undefined && body.childAge !== null) ||
+        (body.dailyLimitMinutes !== undefined && body.dailyLimitMinutes !== null)
+      ) {
+        const updatedAge = body.childAge !== undefined && body.childAge !== null
+          ? clampChildAge(body.childAge)
+          : clampChildAge(child.age);
+        const rawLimit = parseInt(body.dailyLimitMinutes, 10);
+        const updatedLimit = Number.isFinite(rawLimit) && rawLimit > 0
+          ? rawLimit
+          : child.dailyLimitMinutes || suggestedDailyLimitForAge(updatedAge);
+        child = await dbStore.upsertChild({
+          ...child,
+          age: updatedAge,
+          dailyLimitMinutes: updatedLimit
+        });
+      }
+
+      const { deviceToken } = await attachDeviceToChild({
+        child,
+        parentId: parent.id,
+        body
+      });
+
+      return respond(res, 200, {
+        ok: true,
+        message: `Phone linked directly to ${child.name}!`,
+        childId: child.id,
+        childName: child.name,
+        childAge: child.age,
+        dailyLimitMinutes: child.dailyLimitMinutes,
         deviceToken,
         serverTime: Date.now()
       });
@@ -1243,27 +1337,31 @@ async function requestHandler(req, res) {
       if (!body.name) return respond(res, 400, { error: 'Child name is required' });
 
       const cleanName = String(body.name).trim();
-      const targetId = body.id || `child-${Date.now()}`;
-      if (body.id) {
-        const existing = await dbStore.getChildById(body.id);
-        if (existing && existing.parentId !== parentUser.id) {
-          return respond(res, 403, { error: 'Access denied for this child profile' });
-        }
+      const existing = body.id ? await dbStore.getChildById(body.id) : null;
+      if (existing && existing.parentId !== parentUser.id) {
+        return respond(res, 403, { error: 'Access denied for this child profile' });
       }
+      const targetId = existing ? existing.id : (body.id || `child-${Date.now()}`);
+      const validAge = body.age !== undefined ? clampChildAge(body.age) : (existing?.age || 10);
+      const rawLimit = parseInt(body.dailyLimitMinutes, 10);
+      const dailyLimitMinutes = Number.isFinite(rawLimit) && rawLimit > 0
+        ? rawLimit
+        : (existing?.dailyLimitMinutes || suggestedDailyLimitForAge(validAge));
 
       const newChild = await dbStore.upsertChild({
+        ...(existing || {}),
         id: targetId,
         parentId: parentUser.id,
         name: cleanName,
-        age: Number(body.age) || 10,
+        age: validAge,
         avatar: body.avatar || cleanName.toLowerCase().replace(/[^a-z]/g, '') || 'default',
-        deviceName: body.deviceName || 'Pending Setup',
-        deviceModel: body.deviceModel || 'Android Device',
-        batteryLevel: body.batteryLevel !== undefined ? body.batteryLevel : null,
-        isOnline: false,
-        lastSyncAt: 0,
-        dailyLimitMinutes: Number(body.dailyLimitMinutes) || 120,
-        createdAt: Date.now()
+        deviceName: body.deviceName || existing?.deviceName || 'Pending Setup',
+        deviceModel: body.deviceModel || existing?.deviceModel || 'Android Device',
+        batteryLevel: body.batteryLevel !== undefined ? body.batteryLevel : (existing?.batteryLevel ?? null),
+        isOnline: existing ? Boolean(existing.isOnline) : false,
+        lastSyncAt: existing ? (Number(existing.lastSyncAt) || 0) : 0,
+        dailyLimitMinutes,
+        createdAt: existing?.createdAt || Date.now()
       });
 
       broadcastEvent('child_added', { child: newChild });

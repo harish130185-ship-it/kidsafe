@@ -25,10 +25,8 @@ import androidx.navigation.compose.*
 import com.kidsafe.monitor.data.local.SecurePrefs
 import com.kidsafe.monitor.data.remote.ApiClient
 import com.kidsafe.monitor.data.remote.PasswordLoginRequest
-import com.kidsafe.monitor.ui.ChildConsentScreen
-import com.kidsafe.monitor.ui.ParentDashboardScreen
-import com.kidsafe.monitor.ui.ParentPortalScreen
-import com.kidsafe.monitor.ui.TimelineScreen
+import com.kidsafe.monitor.service.MonitorManager
+import com.kidsafe.monitor.ui.*
 import com.kidsafe.monitor.ui.theme.DangerRed
 import com.kidsafe.monitor.ui.theme.IndigoPrimary
 import com.kidsafe.monitor.ui.theme.KidSafeTheme
@@ -37,6 +35,10 @@ import kotlinx.coroutines.launch
 import java.security.MessageDigest
 
 sealed class Screen(val route: String, val title: String, val icon: ImageVector) {
+    object ModeSelection : Screen("mode_selection", "Select Mode", Icons.Default.Devices)
+    object AuthLogin : Screen("auth_login", "Sign In", Icons.Default.Login)
+    object ChildPicker : Screen("child_picker", "Select Child", Icons.Default.ChildCare)
+    object ParentConsole : Screen("parent_console", "Parent Home", Icons.Default.FamilyRestroom)
     object ParentHome : Screen("parent_home", "Kid Mode", Icons.Default.Dashboard)
     object Timeline : Screen("timeline", "Timeline", Icons.Default.Timeline)
     object ChildSetup : Screen("child_setup", "Device Setup", Icons.Default.PhoneAndroid)
@@ -78,8 +80,25 @@ class MainActivity : ComponentActivity() {
                 val navController = rememberNavController()
 
                 var isParentModeUnlocked by remember { mutableStateOf(false) }
-                var parentSessionToken by remember { mutableStateOf("") }
+                var parentSessionToken by remember {
+                    mutableStateOf(SecurePrefs.getSecret(context, "parent_session_token").trim())
+                }
+                var selectedRoleForAuth by remember { mutableStateOf("parent") }
+                var selectedPortalChildId by remember { mutableStateOf<String?>(null) }
                 var showParentLoginDialog by remember { mutableStateOf(false) }
+
+                val initialRoute = remember {
+                    val savedMode = prefs.getString("device_mode", "") ?: ""
+                    val rememberMe = prefs.getBoolean("remember_me", false)
+                    val savedToken = SecurePrefs.getSecret(context, "parent_session_token").trim()
+                    val isChildActive = savedMode == "child" ||
+                        (savedMode.isBlank() && (MonitorManager.isDeviceConnected(context) || MonitorManager.isConsentGranted(context)))
+                    when {
+                        isChildActive -> Screen.ParentHome.route
+                        savedMode == "parent" && rememberMe && savedToken.isNotBlank() -> Screen.ParentConsole.route
+                        else -> Screen.ModeSelection.route
+                    }
+                }
 
                 var loginEmail by remember {
                     mutableStateOf(prefs.getString("parent_email", "") ?: "")
@@ -89,15 +108,18 @@ class MainActivity : ComponentActivity() {
                 var isAuthenticating by remember { mutableStateOf(false) }
                 var loginError by remember { mutableStateOf<String?>(null) }
 
-                val items = listOf(
+                val navBackStackEntry by navController.currentBackStackEntryAsState()
+                val currentRoute = navBackStackEntry?.destination?.route
+
+                val kidBottomNavItems = listOf(
                     Screen.ParentHome,
                     Screen.Timeline,
                     Screen.ChildSetup,
                     Screen.ParentPortal
                 )
-
-                val navBackStackEntry by navController.currentBackStackEntryAsState()
-                val currentRoute = navBackStackEntry?.destination?.route
+                val showKidBottomBar = currentRoute == Screen.ParentHome.route ||
+                    currentRoute == Screen.Timeline.route ||
+                    currentRoute == Screen.ChildSetup.route
 
                 // Guardian Authentication Dialog for entering Parent Mode
                 if (showParentLoginDialog) {
@@ -280,10 +302,10 @@ class MainActivity : ComponentActivity() {
 
                 Scaffold(
                     bottomBar = {
-                        // Hide bottom bar when inside full-screen Parent Portal
-                        if (currentRoute != Screen.ParentPortal.route) {
+                        // Show bottom bar only inside Kid Mode views
+                        if (showKidBottomBar) {
                             NavigationBar {
-                                items.forEach { screen ->
+                                kidBottomNavItems.forEach { screen ->
                                     val selected = currentRoute == screen.route
                                     NavigationBarItem(
                                         icon = { Icon(screen.icon, contentDescription = screen.title) },
@@ -292,13 +314,13 @@ class MainActivity : ComponentActivity() {
                                         onClick = {
                                             if (screen == Screen.ParentPortal) {
                                                 if (isParentModeUnlocked) {
-                                                    navController.navigate(Screen.ParentPortal.route)
+                                                    navController.navigate(Screen.ParentConsole.route)
                                                 } else {
                                                     showParentLoginDialog = true
                                                 }
                                             } else if (currentRoute != screen.route) {
                                                 navController.navigate(screen.route) {
-                                                    popUpTo(navController.graph.startDestinationId) {
+                                                    popUpTo(Screen.ParentHome.route) {
                                                         saveState = true
                                                     }
                                                     launchSingleTop = true
@@ -318,16 +340,118 @@ class MainActivity : ComponentActivity() {
                 ) { innerPadding ->
                     NavHost(
                         navController = navController,
-                        startDestination = Screen.ParentHome.route,
+                        startDestination = initialRoute,
                         modifier = Modifier.padding(innerPadding)
                     ) {
+                        composable(Screen.ModeSelection.route) {
+                            ModeSelectionScreen(
+                                onSelectParent = {
+                                    selectedRoleForAuth = "parent"
+                                    val savedTok = SecurePrefs.getSecret(context, "parent_session_token").trim()
+                                    val rem = prefs.getBoolean("remember_me", false)
+                                    if (rem && savedTok.isNotBlank()) {
+                                        parentSessionToken = savedTok
+                                        prefs.edit().putString("device_mode", "parent").apply()
+                                        navController.navigate(Screen.ParentConsole.route) {
+                                            popUpTo(0) { inclusive = true }
+                                        }
+                                    } else {
+                                        navController.navigate(Screen.AuthLogin.route)
+                                    }
+                                },
+                                onSelectChild = {
+                                    selectedRoleForAuth = "child"
+                                    navController.navigate(Screen.AuthLogin.route)
+                                }
+                            )
+                        }
+
+                        composable(Screen.AuthLogin.route) {
+                            LoginAndSignUpScreen(
+                                selectedRole = selectedRoleForAuth,
+                                onBackToRoleSelect = {
+                                    navController.navigate(Screen.ModeSelection.route) {
+                                        popUpTo(0) { inclusive = true }
+                                    }
+                                },
+                                onParentSignedIn = { token, _, _ ->
+                                    parentSessionToken = token
+                                    isParentModeUnlocked = true
+                                    navController.navigate(Screen.ParentConsole.route) {
+                                        popUpTo(0) { inclusive = true }
+                                    }
+                                },
+                                onChildSignedInForPicker = { token, _, _ ->
+                                    parentSessionToken = token
+                                    navController.navigate(Screen.ChildPicker.route)
+                                },
+                                onChildPairedByCode = {
+                                    navController.navigate(Screen.ParentHome.route) {
+                                        popUpTo(0) { inclusive = true }
+                                    }
+                                }
+                            )
+                        }
+
+                        composable(Screen.ChildPicker.route) {
+                            val rawUrl = prefs.getString("server_url", "https://kidsafe.railplus.in") ?: "https://kidsafe.railplus.in"
+                            val serverUrl = if (rawUrl.startsWith("https://")) rawUrl else "https://kidsafe.railplus.in"
+                            val effTok = if (parentSessionToken.isNotBlank()) parentSessionToken else SecurePrefs.getSecret(context, "parent_session_token").trim()
+                            ChildSelectorAndAgeScreen(
+                                parentToken = effTok,
+                                serverUrl = serverUrl,
+                                onBack = { navController.popBackStack() },
+                                onChildLinked = {
+                                    navController.navigate(Screen.ParentHome.route) {
+                                        popUpTo(0) { inclusive = true }
+                                    }
+                                }
+                            )
+                        }
+
+                        composable(Screen.ParentConsole.route) {
+                            val rawUrl = prefs.getString("server_url", "https://kidsafe.railplus.in") ?: "https://kidsafe.railplus.in"
+                            val serverUrl = if (rawUrl.startsWith("https://")) rawUrl else "https://kidsafe.railplus.in"
+                            val effTok = if (parentSessionToken.isNotBlank()) parentSessionToken else SecurePrefs.getSecret(context, "parent_session_token").trim()
+                            ParentHomeScreen(
+                                parentToken = effTok,
+                                serverUrl = serverUrl,
+                                onOpenChildDashboard = { childId ->
+                                    selectedPortalChildId = childId
+                                    navController.navigate(Screen.ParentPortal.route)
+                                },
+                                onSwitchToRoleSelection = {
+                                    if ((prefs.getString("device_mode", "") ?: "") == "child") {
+                                        isParentModeUnlocked = false
+                                        navController.navigate(Screen.ParentHome.route) {
+                                            popUpTo(0) { inclusive = true }
+                                        }
+                                    } else {
+                                        prefs.edit().remove("device_mode").apply()
+                                        navController.navigate(Screen.ModeSelection.route) {
+                                            popUpTo(0) { inclusive = true }
+                                        }
+                                    }
+                                },
+                                onLogout = {
+                                    isParentModeUnlocked = false
+                                    parentSessionToken = ""
+                                    prefs.edit().putBoolean("remember_me", false).remove("device_mode").apply()
+                                    SecurePrefs.putSecret(context, "parent_session_token", "")
+                                    navController.navigate(Screen.ModeSelection.route) {
+                                        popUpTo(0) { inclusive = true }
+                                    }
+                                }
+                            )
+                        }
+
                         composable(Screen.ParentHome.route) {
                             ParentDashboardScreen(
                                 onNavigateTimeline = { navController.navigate(Screen.Timeline.route) },
                                 onNavigateLimits = { navController.navigate(Screen.ParentHome.route) },
                                 onSwitchParentMode = {
                                     if (isParentModeUnlocked) {
-                                        navController.navigate(Screen.ParentPortal.route)
+                                        navController.navigate(Screen.ParentConsole.route)
                                     } else {
                                         showParentLoginDialog = true
                                     }
@@ -341,11 +465,17 @@ class MainActivity : ComponentActivity() {
                             ChildConsentScreen(
                                 onNavigateHome = {
                                     navController.navigate(Screen.ParentHome.route) {
-                                        popUpTo(navController.graph.startDestinationId) {
+                                        popUpTo(Screen.ParentHome.route) {
                                             saveState = true
                                         }
                                         launchSingleTop = true
                                         restoreState = true
+                                    }
+                                },
+                                onSwitchMode = {
+                                    isParentModeUnlocked = false
+                                    navController.navigate(Screen.ModeSelection.route) {
+                                        popUpTo(0) { inclusive = true }
                                     }
                                 }
                             )
@@ -358,10 +488,17 @@ class MainActivity : ComponentActivity() {
                             ParentPortalScreen(
                                 serverUrl = serverUrl,
                                 sessionToken = effectiveToken,
+                                selectedChildId = selectedPortalChildId,
                                 onExitKidMode = {
-                                    isParentModeUnlocked = false
-                                    navController.navigate(Screen.ParentHome.route) {
-                                        popUpTo(0) { inclusive = true }
+                                    if ((prefs.getString("device_mode", "") ?: "") == "parent") {
+                                        navController.navigate(Screen.ParentConsole.route) {
+                                            popUpTo(Screen.ParentConsole.route) { inclusive = true }
+                                        }
+                                    } else {
+                                        isParentModeUnlocked = false
+                                        navController.navigate(Screen.ParentHome.route) {
+                                            popUpTo(0) { inclusive = true }
+                                        }
                                     }
                                 }
                             )
