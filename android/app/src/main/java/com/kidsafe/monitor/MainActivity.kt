@@ -39,6 +39,7 @@ sealed class Screen(val route: String, val title: String, val icon: ImageVector)
     object AuthLogin : Screen("auth_login", "Sign In", Icons.Default.Login)
     object ChildPicker : Screen("child_picker", "Select Child", Icons.Default.ChildCare)
     object ParentConsole : Screen("parent_console", "Parent Home", Icons.Default.FamilyRestroom)
+    object AppLocks : Screen("app_locks", "App Locks", Icons.Default.Lock)
     object ParentHome : Screen("parent_home", "Kid Mode", Icons.Default.Dashboard)
     object Timeline : Screen("timeline", "Timeline", Icons.Default.Timeline)
     object ChildSetup : Screen("child_setup", "Device Setup", Icons.Default.PhoneAndroid)
@@ -85,6 +86,7 @@ class MainActivity : ComponentActivity() {
                 }
                 var selectedRoleForAuth by remember { mutableStateOf("parent") }
                 var selectedPortalChildId by remember { mutableStateOf<String?>(null) }
+                var selectedAppLocksChildName by remember { mutableStateOf("Child") }
                 var showParentLoginDialog by remember { mutableStateOf(false) }
 
                 val initialRoute = remember {
@@ -416,6 +418,11 @@ class MainActivity : ComponentActivity() {
                             ParentHomeScreen(
                                 parentToken = effTok,
                                 serverUrl = serverUrl,
+                                onOpenAppLocks = { childId, childName ->
+                                    selectedPortalChildId = childId
+                                    selectedAppLocksChildName = childName
+                                    navController.navigate(Screen.AppLocks.route)
+                                },
                                 onOpenChildDashboard = { childId ->
                                     selectedPortalChildId = childId
                                     navController.navigate(Screen.ParentPortal.route)
@@ -442,6 +449,21 @@ class MainActivity : ComponentActivity() {
                                         popUpTo(0) { inclusive = true }
                                     }
                                 }
+                            )
+                        }
+
+                        composable(Screen.AppLocks.route) {
+                            val rawUrl = prefs.getString("server_url", "https://kidsafe.railplus.in") ?: "https://kidsafe.railplus.in"
+                            val serverUrl = if (rawUrl.startsWith("https://")) rawUrl else "https://kidsafe.railplus.in"
+                            val effTok = if (parentSessionToken.isNotBlank()) parentSessionToken else SecurePrefs.getSecret(context, "parent_session_token").trim()
+                            val targetChildId = selectedPortalChildId ?: ""
+                            AppLocksManagerScreen(
+                                childId = targetChildId,
+                                childName = selectedAppLocksChildName,
+                                parentToken = effTok,
+                                serverUrl = serverUrl,
+                                onBack = { navController.popBackStack() },
+                                onOpenWebPortal = { navController.navigate(Screen.ParentPortal.route) }
                             )
                         }
 

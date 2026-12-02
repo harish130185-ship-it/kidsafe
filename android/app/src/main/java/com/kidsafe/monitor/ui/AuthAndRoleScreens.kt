@@ -760,6 +760,7 @@ fun ChildSelectorAndAgeScreen(
 fun ParentHomeScreen(
     parentToken: String,
     serverUrl: String,
+    onOpenAppLocks: (childId: String, childName: String) -> Unit = { _, _ -> },
     onOpenChildDashboard: (childId: String) -> Unit,
     onSwitchToRoleSelection: () -> Unit,
     onLogout: () -> Unit
@@ -1033,52 +1034,70 @@ fun ParentHomeScreen(
                                 }
                             }
 
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
-                            ) {
-                                Button(
-                                    onClick = { onOpenChildDashboard(child.id) },
-                                    colors = ButtonDefaults.buttonColors(containerColor = TurquoisePrimary),
-                                    shape = RoundedCornerShape(12.dp),
-                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
-                                    modifier = Modifier.weight(1f)
+                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
                                 ) {
-                                    Text("Manage & Lock", fontSize = 12.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+                                    Button(
+                                        onClick = { onOpenAppLocks(child.id, child.name) },
+                                        colors = ButtonDefaults.buttonColors(containerColor = TurquoisePrimary),
+                                        shape = RoundedCornerShape(12.dp),
+                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                                        modifier = Modifier.weight(1f)
+                                    ) {
+                                        Icon(Icons.Default.LockClock, contentDescription = null, modifier = Modifier.size(16.dp))
+                                        Spacer(modifier = Modifier.width(6.dp))
+                                        Text("App Locks & Time", fontSize = 12.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+                                    }
+                                    OutlinedButton(
+                                        onClick = { onOpenChildDashboard(child.id) },
+                                        shape = RoundedCornerShape(12.dp),
+                                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp)
+                                    ) {
+                                        Text("Reports", fontSize = 12.sp, maxLines = 1)
+                                    }
                                 }
-                                OutlinedButton(
-                                    onClick = {
-                                        editingChild = child
-                                        showChildDialog = true
-                                    },
-                                    shape = RoundedCornerShape(12.dp),
-                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp)
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
                                 ) {
-                                    Text("Edit Age", fontSize = 12.sp, maxLines = 1)
-                                }
-                                OutlinedButton(
-                                    onClick = {
-                                        scope.launch {
-                                            try {
-                                                val res = ApiClient.create(serverUrl).generatePairingCode(
-                                                    "Bearer $parentToken",
-                                                    GeneratePairingRequest(child.id)
-                                                )
-                                                if (res.isSuccessful && res.body()?.ok == true) {
-                                                    generatedForChildName = child.name
-                                                    generatedPairingCode = res.body()?.pairingCode
-                                                } else {
-                                                    errorMsg = res.body()?.error ?: "Unable to generate pairing code"
+                                    OutlinedButton(
+                                        onClick = {
+                                            editingChild = child
+                                            showChildDialog = true
+                                        },
+                                        shape = RoundedCornerShape(12.dp),
+                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 7.dp),
+                                        modifier = Modifier.weight(1f)
+                                    ) {
+                                        Text("Edit Child & Age", fontSize = 12.sp, maxLines = 1)
+                                    }
+                                    OutlinedButton(
+                                        onClick = {
+                                            scope.launch {
+                                                try {
+                                                    val res = ApiClient.create(serverUrl).generatePairingCode(
+                                                        "Bearer $parentToken",
+                                                        GeneratePairingRequest(child.id)
+                                                    )
+                                                    if (res.isSuccessful && res.body()?.ok == true) {
+                                                        generatedForChildName = child.name
+                                                        generatedPairingCode = res.body()?.pairingCode
+                                                    } else {
+                                                        errorMsg = res.body()?.error ?: "Unable to generate pairing code"
+                                                    }
+                                                } catch (e: Exception) {
+                                                    errorMsg = "Pairing code error: ${e.message}"
                                                 }
-                                            } catch (e: Exception) {
-                                                errorMsg = "Pairing code error: ${e.message}"
                                             }
-                                        }
-                                    },
-                                    shape = RoundedCornerShape(12.dp),
-                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp)
-                                ) {
-                                    Text("Code", fontSize = 12.sp, maxLines = 1)
+                                        },
+                                        shape = RoundedCornerShape(12.dp),
+                                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 7.dp),
+                                        modifier = Modifier.weight(1f)
+                                    ) {
+                                        Text("Pair Code", fontSize = 12.sp, maxLines = 1)
+                                    }
                                 }
                             }
                         }

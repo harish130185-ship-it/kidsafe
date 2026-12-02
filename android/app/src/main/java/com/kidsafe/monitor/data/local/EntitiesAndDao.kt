@@ -32,6 +32,7 @@ data class AppLimitEntity(
     val category: String,
     val dailyLimitMinutes: Int,
     val isBlocked: Boolean,
+    val lockUntil: Long = 0L,
     val scheduleStart: String? = null,
     val scheduleEnd: String? = null
 )
@@ -55,6 +56,17 @@ interface ActivityDao {
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun saveAppLimits(limits: List<AppLimitEntity>)
+
+    @Query("DELETE FROM app_limits")
+    suspend fun clearAppLimits()
+
+    @Transaction
+    suspend fun replaceAppLimits(limits: List<AppLimitEntity>) {
+        clearAppLimits()
+        if (limits.isNotEmpty()) {
+            saveAppLimits(limits)
+        }
+    }
 
     @Query("SELECT * FROM app_limits")
     suspend fun getAppLimits(): List<AppLimitEntity>

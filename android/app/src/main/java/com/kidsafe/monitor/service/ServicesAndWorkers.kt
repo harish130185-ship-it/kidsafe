@@ -587,16 +587,25 @@ object MonitorManager {
             }
             if (limitsRes.isSuccessful && limitsRes.body() != null) {
                 setDeviceRevoked(context, false)
-                val limitsEntities = limitsRes.body()!!.limits.map {
-                    com.kidsafe.monitor.data.local.AppLimitEntity(
-                        packageName = it.packageName,
-                        appName = it.name,
-                        category = it.category,
-                        dailyLimitMinutes = it.dailyLimitMinutes,
-                        isBlocked = it.isBlocked
-                    )
-                }
-                AppDatabase.getInstance(context).activityDao().saveAppLimits(limitsEntities)
+                val resBody = limitsRes.body()!!
+                val localNow = System.currentTimeMillis()
+                val serverOffset = if (resBody.serverTime > 0L) (localNow - resBody.serverTime) else 0L
+                val limitsEntities = resBody.limits
+                    .filter { !UsageCollector.isProtectedEssentialPackage(context, it.packageName) }
+                    .map {
+                        val adjustedLockUntil = if (it.lockUntil > 0L) (it.lockUntil + serverOffset).coerceAtLeast(0L) else 0L
+                        com.kidsafe.monitor.data.local.AppLimitEntity(
+                            packageName = it.packageName,
+                            appName = it.name,
+                            category = it.category,
+                            dailyLimitMinutes = it.dailyLimitMinutes.coerceAtLeast(0),
+                            isBlocked = it.isBlocked,
+                            lockUntil = adjustedLockUntil,
+                            scheduleStart = it.scheduleStart,
+                            scheduleEnd = it.scheduleEnd
+                        )
+                    }
+                AppDatabase.getInstance(context).activityDao().replaceAppLimits(limitsEntities)
                 lastLimitsSyncAt = System.currentTimeMillis()
                 true
             } else {
@@ -725,13 +734,15 @@ object MonitorManager {
                     )
                 }
 
+                val installedApps = UsageCollector.collectInstalledLauncherApps(context)
                 val request = SyncReportRequest(
                     childId = childId,
                     day = day,
                     screenUnlocksApprox = finalUnlocks,
                     batteryLevel = batteryLevel,
                     apps = remoteApps,
-                    timeline = remoteTimeline
+                    timeline = remoteTimeline,
+                    installedApps = installedApps
                 )
 
                 val response = api.uploadReport("Bearer $deviceToken", request)

@@ -67,6 +67,102 @@ function sanitizeParent(p) {
   return safe;
 }
 
+const PROTECTED_ESSENTIAL_PACKAGES = new Set([
+  'com.kidsafe.monitor',
+  'net.one97.paytm',
+  'com.phonepe.app',
+  'com.google.android.apps.nbu.paisa.user',
+  'in.org.npci.upiapp',
+  'com.dreamplug.androidapp',
+  'com.axis.mobile',
+  'com.sbi.lotusintouch',
+  'com.sbi.SBIFreedomPlus',
+  'com.snapwork.hdfc',
+  'com.csam.icici.bank.imobile',
+  'com.msf.kbank.mobile',
+  'com.bankofbaroda.mconnect',
+  'com.fss.pnbpsp',
+  'com.android.dialer',
+  'com.google.android.dialer',
+  'com.vivo.dialer',
+  'com.samsung.android.dialer',
+  'com.android.phone',
+  'com.android.contacts',
+  'com.google.android.contacts',
+  'com.android.emergency',
+  'com.android.settings',
+  'com.android.systemui',
+  'com.google.android.inputmethod.latin',
+  'com.google.android.packageinstaller',
+  'com.android.packageinstaller'
+]);
+
+function isProtectedEssentialPackage(pkg) {
+  const clean = String(pkg || '').trim().toLowerCase();
+  if (!clean) return true;
+  if (PROTECTED_ESSENTIAL_PACKAGES.has(clean)) return true;
+  if (clean.includes('launcher') || clean.startsWith('com.android.systemui')) return true;
+  if (clean.includes('.paytm') || clean.includes('phonepe') || clean.includes('paisa.user') || clean.includes('npci.upi')) return true;
+  if (clean.includes('hdfc') || clean.includes('icici') || clean.includes('axis.mobile') || clean.includes('lotusintouch')) return true;
+  if (clean.includes('dialer') || clean.includes('emergency') || clean.includes('inputmethod')) return true;
+  return false;
+}
+
+function buildAvailableAppsForChild(child, reportsByDay, existingLimits = []) {
+  const byPkg = new Map();
+  const putApp = (pkg, name, category, durationMs = 0) => {
+    if (!pkg || isProtectedEssentialPackage(pkg) || pkg === 'system.device') return;
+    const cat = categorize(pkg);
+    const existing = byPkg.get(pkg);
+    byPkg.set(pkg, {
+      package: pkg,
+      name: name || existing?.name || cat.name || pkg,
+      category: category || existing?.category || cat.category || 'Other',
+      durationMs: Math.max(Number(durationMs) || 0, existing?.durationMs || 0)
+    });
+  };
+
+  for (const rep of Object.values(reportsByDay || {})) {
+    for (const a of rep?.apps || []) {
+      putApp(a.package, a.name, a.category, a.durationMs || 0);
+    }
+  }
+  for (const a of child?.installedApps || []) {
+    putApp(a.package, a.name, a.category, 0);
+  }
+  for (const lim of existingLimits || []) {
+    putApp(lim.package, lim.name, lim.category, 0);
+  }
+
+  return [...byPkg.values()].sort((a, b) => (b.durationMs - a.durationMs) || a.name.localeCompare(b.name));
+}
+
+function parseOptionalLimitMinutes(val, fallback = 0) {
+  if (val === undefined || val === null || val === '') return fallback;
+  const n = Number(val);
+  if (!Number.isFinite(n) || n < 0) return fallback;
+  return Math.min(1440, Math.round(n));
+}
+
+function resolveLockUntilTimestamp(rawLockUntil, rawLockDurationMins, now = Date.now()) {
+  if (rawLockDurationMins !== undefined && rawLockDurationMins !== null && rawLockDurationMins !== '') {
+    const mins = Number(rawLockDurationMins);
+    if (Number.isFinite(mins) && mins > 0) {
+      return now + Math.min(1440 * 7, mins) * 60000;
+    }
+    return 0;
+  }
+  const ts = Number(rawLockUntil);
+  return Number.isFinite(ts) && ts > 0 ? Math.round(ts) : 0;
+}
+
+function normalizeLimitScheduleTime(val) {
+  if (val === undefined || val === null) return null;
+  const s = String(val).trim();
+  const m = /^([01]?\d|2[0-3]):([0-5]\d)$/.exec(s);
+  return m ? `${m[1].padStart(2, '0')}:${m[2]}` : null;
+}
+
 // --- REAL SMS DISPATCHERS ---
 async function sendFast2Sms(apiKey, numbers, otp) {
   return new Promise((resolve, reject) => {
@@ -411,11 +507,11 @@ async function requestHandler(req, res) {
     if (req.method === 'GET' && (pathname === '/api/app-version' || pathname === '/api/version')) {
       const versionInfo = {
         ok: true,
-        versionName: process.env.LATEST_APP_VERSION || '1.1.0',
-        versionCode: parseInt(process.env.LATEST_VERSION_CODE || '17', 10),
+        versionName: process.env.LATEST_APP_VERSION || '1.2.0',
+        versionCode: parseInt(process.env.LATEST_VERSION_CODE || '18', 10),
         downloadUrl: '/download/apk',
-        releaseNotes: 'KidSafe Monitor UI/UX upgrade with Role Selection, Email/Password Login & Sign Up, Native Parent Child Selection, and Age-based Limits',
-        publishedAt: '2026-12-01T15:00:00Z'
+        releaseNotes: 'Selective App Lock, Time Lock (Timer & Daily Schedule), and Banking/UPI App Safety Protection',
+        publishedAt: '2026-12-02T11:00:00Z'
       };
       return respond(res, 200, versionInfo);
     }
@@ -1214,6 +1310,12 @@ async function attachDeviceToChild({ child, parentId, body }) {
         receivedAt: Date.now()
       };
       await dbStore.upsertReport(reportData);
+      if (Array.isArray(body.installedApps) && body.installedApps.length > 0) {
+        await dbStore.setChildInstalledApps(
+          childId,
+          body.installedApps.filter(a => a && a.package && !isProtectedEssentialPackage(a.package))
+        );
+      }
 
       const parsedBattery = Number(body.batteryLevel);
       const validBattery = (!isNaN(parsedBattery) && parsedBattery > 0 && parsedBattery <= 100) ? parsedBattery : null;
@@ -1236,8 +1338,9 @@ async function attachDeviceToChild({ child, parentId, body }) {
 
       const limits = await dbStore.getLimitsForChild(childId);
       for (const limit of limits) {
+        if (isProtectedEssentialPackage(limit.package)) continue;
         const app = finalApps.find(a => a.package === limit.package);
-        if (app && app.durationMs >= limit.dailyLimitMinutes * 60000) {
+        if (limit.dailyLimitMinutes > 0 && app && app.durationMs >= limit.dailyLimitMinutes * 60000) {
           const alertId = `alert-limit-${childId}-${limit.package}-${day}`;
           const newAlert = {
             id: alertId,
@@ -1281,20 +1384,30 @@ async function attachDeviceToChild({ child, parentId, body }) {
 
       let childId = url.searchParams.get('childId');
       let dailyLimitMinutes = 120;
+      let targetChildObj = null;
       if (device) {
         childId = device.childId;
         const owned = await dbStore.getChildById(childId);
-        if (owned) dailyLimitMinutes = Number(owned.dailyLimitMinutes) || 120;
+        if (owned) {
+          targetChildObj = owned;
+          dailyLimitMinutes = Number(owned.dailyLimitMinutes) || 120;
+        }
       } else if (parentUser) {
         const children = await dbStore.getChildrenByParent(parentUser.id);
         const owned = children.find(c => c.id === childId) || children[0];
-        if (!owned) return respond(res, 200, { limits: [] });
+        if (!owned) return respond(res, 200, { ok: true, limits: [], availableApps: [], serverTime: Date.now() });
         childId = owned.id;
+        targetChildObj = owned;
         dailyLimitMinutes = Number(owned.dailyLimitMinutes) || 120;
       }
 
-      const limits = await dbStore.getLimitsForChild(childId);
-      return respond(res, 200, { ok: true, limits, dailyLimitMinutes });
+      const [rawLimits, childReports] = await Promise.all([
+        dbStore.getLimitsForChild(childId),
+        dbStore.getReportsForChild(childId)
+      ]);
+      const limits = rawLimits.filter(l => !isProtectedEssentialPackage(l.package));
+      const availableApps = parentUser ? buildAvailableAppsForChild(targetChildObj, childReports, limits) : undefined;
+      return respond(res, 200, { ok: true, limits, availableApps, dailyLimitMinutes, serverTime: Date.now() });
     }
 
     // Device heartbeat / lightweight sync-request poll (called by background service on child phone)
@@ -1562,6 +1675,9 @@ async function attachDeviceToChild({ child, parentId, body }) {
         .sort((a, b) => Number(b.time || 0) - Number(a.time || 0))
         .slice(0, 50);
 
+      const safeLimits = (limits || []).filter(l => !isProtectedEssentialPackage(l.package));
+      const availableApps = buildAvailableAppsForChild(child, childReports, safeLimits);
+
       return respond(res, 200, {
         child: { ...child, lastSync: child.lastSyncAt },
         parent: safeParent,
@@ -1599,9 +1715,11 @@ async function attachDeviceToChild({ child, parentId, body }) {
           categoryBreakdown: catTotals
         },
         mostUsedApps: (todayReport.apps || []).slice(0, 8),
+        allUsedApps: todayReport.apps || [],
+        availableApps,
         timeline: sortedTimeline,
         alerts,
-        limits
+        limits: safeLimits
       });
     }
 
@@ -1654,10 +1772,10 @@ async function attachDeviceToChild({ child, parentId, body }) {
       return respond(res, 200, { childId: targetChild.id, filter, count: events.length, events: events.slice(0, 100) });
     }
 
-    // 18. POST /api/limits: Save single app limit or bulk limits + daily allowance
+    // 18. POST /api/limits: Save single app limit or bulk limits + time locks + daily allowance
     if (req.method === 'POST' && pathname === '/api/limits') {
       const body = JSON.parse(await read(req));
-      const { childId, package: pkg, name, category, dailyLimitMinutes, isBlocked, limits } = body;
+      const { childId, package: pkg, name, category, dailyLimitMinutes, isBlocked, lockUntil, lockDurationMinutes, scheduleStart, scheduleEnd, action, limits } = body;
       if (!childId) return respond(res, 400, { error: 'childId is required' });
 
       const child = await dbStore.getChildById(childId);
@@ -1665,30 +1783,69 @@ async function attachDeviceToChild({ child, parentId, body }) {
         return respond(res, 403, { error: 'Access denied for this child profile' });
       }
 
+      const now = Date.now();
       let updatedLimits = [];
       if (Array.isArray(limits) || (dailyLimitMinutes !== undefined && !pkg)) {
+        const sanitized = Array.isArray(limits)
+          ? limits
+            .filter(item => item && item.package && !isProtectedEssentialPackage(item.package))
+            .map(item => {
+              const sStart = normalizeLimitScheduleTime(item.scheduleStart);
+              const sEnd = normalizeLimitScheduleTime(item.scheduleEnd);
+              return {
+                ...item,
+                dailyLimitMinutes: parseOptionalLimitMinutes(item.dailyLimitMinutes, 0),
+                isBlocked: Boolean(item.isBlocked),
+                lockUntil: resolveLockUntilTimestamp(item.lockUntil, item.lockDurationMinutes, now),
+                scheduleStart: sStart && sEnd ? sStart : null,
+                scheduleEnd: sStart && sEnd ? sEnd : null
+              };
+            })
+          : undefined;
         updatedLimits = await dbStore.replaceLimitsAndDailyLimit(
           childId,
-          limits,
+          sanitized,
           dailyLimitMinutes !== undefined ? Number(dailyLimitMinutes) : undefined,
           categorize
         );
       } else if (pkg) {
-        const cat = categorize(pkg);
-        updatedLimits = await dbStore.upsertLimit(childId, {
-          package: pkg,
-          name: name || cat.name,
-          category: category || cat.category,
-          dailyLimitMinutes: Number(dailyLimitMinutes) || 30,
-          isBlocked: Boolean(isBlocked)
-        });
+        const cleanPkg = String(pkg).trim();
+        if (isProtectedEssentialPackage(cleanPkg)) {
+          return respond(res, 400, { error: 'Banking, UPI, dialer and essential phone apps cannot be locked for safety.' });
+        }
+        if (action === 'delete') {
+          updatedLimits = await dbStore.removeLimit(childId, cleanPkg);
+        } else {
+          const cat = categorize(cleanPkg);
+          const sStart = normalizeLimitScheduleTime(scheduleStart);
+          const sEnd = normalizeLimitScheduleTime(scheduleEnd);
+          const cleanDailyLimit = parseOptionalLimitMinutes(dailyLimitMinutes, 0);
+          const cleanLockUntil = resolveLockUntilTimestamp(lockUntil, lockDurationMinutes, now);
+          const blocked = Boolean(isBlocked);
+
+          if (!blocked && cleanDailyLimit === 0 && cleanLockUntil === 0 && !(sStart && sEnd)) {
+            updatedLimits = await dbStore.removeLimit(childId, cleanPkg);
+          } else {
+            updatedLimits = await dbStore.upsertLimit(childId, {
+              package: cleanPkg,
+              name: name || cat.name,
+              category: category || cat.category,
+              dailyLimitMinutes: cleanDailyLimit,
+              isBlocked: blocked,
+              lockUntil: cleanLockUntil,
+              scheduleStart: sStart && sEnd ? sStart : null,
+              scheduleEnd: sStart && sEnd ? sEnd : null
+            });
+          }
+        }
       } else {
         return respond(res, 400, { error: 'package or limits array is required' });
       }
 
+      const safeUpdated = (updatedLimits || []).filter(l => !isProtectedEssentialPackage(l.package));
       await dbStore.requestChildSync(childId, Date.now());
-      broadcastEvent('limits_updated', { childId, limits: updatedLimits });
-      return respond(res, 200, { ok: true, limits: updatedLimits });
+      broadcastEvent('limits_updated', { childId, limits: safeUpdated });
+      return respond(res, 200, { ok: true, limits: safeUpdated, serverTime: Date.now() });
     }
 
     // 19. POST /api/alerts/mark-read

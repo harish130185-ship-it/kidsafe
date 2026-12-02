@@ -9,13 +9,21 @@ import retrofit2.converter.gson.GsonConverterFactory
 import retrofit2.http.*
 import java.util.concurrent.TimeUnit
 
+data class InstalledAppInfo(
+    @SerializedName("package") val packageName: String,
+    @SerializedName("name") val name: String,
+    @SerializedName("category") val category: String = "Other",
+    @SerializedName("durationMs") val durationMs: Long = 0L
+)
+
 data class SyncReportRequest(
     @SerializedName("childId") val childId: String,
     @SerializedName("day") val day: String,
     @SerializedName("screenUnlocksApprox") val screenUnlocksApprox: Int,
     @SerializedName("batteryLevel") val batteryLevel: Int,
     @SerializedName("apps") val apps: List<RemoteAppUsage>,
-    @SerializedName("timeline") val timeline: List<RemoteTimelineEvent>
+    @SerializedName("timeline") val timeline: List<RemoteTimelineEvent>,
+    @SerializedName("installedApps") val installedApps: List<InstalledAppInfo> = emptyList()
 )
 
 data class RemoteAppUsage(
@@ -43,7 +51,11 @@ data class SyncResponse(
 )
 
 data class LimitsResponse(
-    @SerializedName("limits") val limits: List<RemoteLimitItem>
+    @SerializedName("ok") val ok: Boolean = true,
+    @SerializedName("limits") val limits: List<RemoteLimitItem> = emptyList(),
+    @SerializedName("availableApps") val availableApps: List<InstalledAppInfo> = emptyList(),
+    @SerializedName("dailyLimitMinutes") val dailyLimitMinutes: Int = 120,
+    @SerializedName("serverTime") val serverTime: Long = 0L
 )
 
 data class RemoteLimitItem(
@@ -51,7 +63,31 @@ data class RemoteLimitItem(
     @SerializedName("name") val name: String,
     @SerializedName("category") val category: String,
     @SerializedName("dailyLimitMinutes") val dailyLimitMinutes: Int,
-    @SerializedName("isBlocked") val isBlocked: Boolean
+    @SerializedName("isBlocked") val isBlocked: Boolean,
+    @SerializedName("lockUntil") val lockUntil: Long = 0L,
+    @SerializedName("scheduleStart") val scheduleStart: String? = null,
+    @SerializedName("scheduleEnd") val scheduleEnd: String? = null
+)
+
+data class SaveLimitRequest(
+    @SerializedName("childId") val childId: String,
+    @SerializedName("package") val packageName: String,
+    @SerializedName("name") val name: String,
+    @SerializedName("category") val category: String,
+    @SerializedName("dailyLimitMinutes") val dailyLimitMinutes: Int = 0,
+    @SerializedName("isBlocked") val isBlocked: Boolean = false,
+    @SerializedName("lockUntil") val lockUntil: Long? = null,
+    @SerializedName("lockDurationMinutes") val lockDurationMinutes: Int? = null,
+    @SerializedName("scheduleStart") val scheduleStart: String? = null,
+    @SerializedName("scheduleEnd") val scheduleEnd: String? = null,
+    @SerializedName("action") val action: String? = null
+)
+
+data class SaveLimitResponse(
+    @SerializedName("ok") val ok: Boolean = false,
+    @SerializedName("limits") val limits: List<RemoteLimitItem> = emptyList(),
+    @SerializedName("serverTime") val serverTime: Long = 0L,
+    @SerializedName("error") val error: String? = null
 )
 
 data class ClaimPairingRequest(
@@ -180,6 +216,12 @@ interface KidSafeApiService {
         @Header("Authorization") bearerToken: String,
         @Query("childId") childId: String
     ): Response<LimitsResponse>
+
+    @POST("api/limits")
+    suspend fun saveAppLimit(
+        @Header("Authorization") bearerToken: String,
+        @Body request: SaveLimitRequest
+    ): Response<SaveLimitResponse>
 
     @GET("api/device/ping")
     suspend fun pingDevice(

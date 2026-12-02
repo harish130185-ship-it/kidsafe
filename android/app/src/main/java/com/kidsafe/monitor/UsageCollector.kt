@@ -4,8 +4,11 @@ import android.app.AppOpsManager
 import android.app.usage.UsageEvents
 import android.app.usage.UsageStatsManager
 import android.content.Context
-import android.content.pm.ApplicationInfo
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.os.Build
 import android.os.Process
+import com.kidsafe.monitor.data.remote.InstalledAppInfo
 import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Date
@@ -205,6 +208,77 @@ object UsageCollector {
             total
         } catch (_: Exception) {
             0L
+        }
+    }
+
+    private val protectedExactPackages = setOf(
+        "net.one97.paytm",
+        "com.phonepe.app",
+        "com.google.android.apps.nbu.paisa.user",
+        "in.org.npci.upiapp",
+        "com.dreamplug.androidapp",
+        "com.axis.mobile",
+        "com.sbi.lotusintouch",
+        "com.sbi.SBIFreedomPlus",
+        "com.snapwork.hdfc",
+        "com.csam.icici.bank.imobile",
+        "com.msf.kbank.mobile",
+        "com.bankofbaroda.mconnect",
+        "com.fss.pnbpsp",
+        "com.android.dialer",
+        "com.google.android.dialer",
+        "com.vivo.dialer",
+        "com.samsung.android.dialer",
+        "com.android.phone",
+        "com.android.contacts",
+        "com.google.android.contacts",
+        "com.android.emergency",
+        "com.android.settings",
+        "com.android.systemui",
+        "com.google.android.inputmethod.latin",
+        "com.google.android.packageinstaller",
+        "com.android.packageinstaller",
+        "com.miui.home"
+    )
+
+    fun isProtectedEssentialPackage(context: Context, packageName: String): Boolean {
+        val pkg = packageName.trim()
+        val lower = pkg.lowercase(Locale.US)
+        if (lower.isBlank() || lower == context.packageName.lowercase(Locale.US)) return true
+        if (protectedExactPackages.contains(lower)) return true
+        if (lower.startsWith("com.android.systemui") || lower.contains("launcher") || lower.contains("inputmethod")) return true
+        if (lower.contains(".paytm") || lower.contains("phonepe") || lower.contains("paisa.user") || lower.contains("npci.upi")) return true
+        if (lower.contains("hdfc") || lower.contains("icici") || lower.contains("axis.mobile") || lower.contains("lotusintouch")) return true
+        if (lower.contains("dialer") || lower.contains("emergency")) return true
+        return false
+    }
+
+    fun collectInstalledLauncherApps(context: Context): List<InstalledAppInfo> {
+        return try {
+            val pm = context.packageManager
+            val launcherIntent = Intent(Intent.ACTION_MAIN).apply {
+                addCategory(Intent.CATEGORY_LAUNCHER)
+            }
+            val resolved = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                pm.queryIntentActivities(launcherIntent, PackageManager.ResolveInfoFlags.of(0L))
+            } else {
+                @Suppress("DEPRECATION")
+                pm.queryIntentActivities(launcherIntent, 0)
+            }
+            val seen = LinkedHashMap<String, InstalledAppInfo>()
+            for (ri in resolved) {
+                val pkg = ri.activityInfo?.packageName ?: continue
+                if (seen.containsKey(pkg) || isProtectedEssentialPackage(context, pkg)) continue
+                val (label, cat) = getAppMetadata(context, pkg)
+                seen[pkg] = InstalledAppInfo(
+                    packageName = pkg,
+                    name = label,
+                    category = cat
+                )
+            }
+            seen.values.sortedBy { it.name.lowercase(Locale.US) }.take(250)
+        } catch (_: Exception) {
+            emptyList()
         }
     }
 }

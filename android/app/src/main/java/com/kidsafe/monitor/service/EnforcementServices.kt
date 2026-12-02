@@ -12,6 +12,7 @@ import android.widget.Toast
 import com.kidsafe.monitor.UsageCollector
 import com.kidsafe.monitor.data.local.AppDatabase
 import com.kidsafe.monitor.ui.BlockedAppActivity
+import java.util.Calendar
 import kotlinx.coroutines.*
 import org.json.JSONObject
 
@@ -39,12 +40,29 @@ class KidSafeAccessibilityService : AccessibilityService() {
     private var lastOverlimitSyncAt: Long = 0L
 
     private fun isIgnoredPackage(packageName: String): Boolean {
-        if (packageName == applicationContext.packageName) return true
-        if (packageName.startsWith("com.android.systemui")) return true
-        if (packageName == "com.google.android.inputmethod.latin") return true
-        if (packageName.contains("launcher", ignoreCase = true)) return true
-        if (packageName == "com.miui.home") return true
-        return false
+        return UsageCollector.isProtectedEssentialPackage(applicationContext, packageName)
+    }
+
+    private fun isWithinScheduleWindow(startStr: String?, endStr: String?): Boolean {
+        if (startStr.isNullOrBlank() || endStr.isNullOrBlank()) return false
+        return try {
+            val sParts = startStr.trim().split(":")
+            val eParts = endStr.trim().split(":")
+            if (sParts.size != 2 || eParts.size != 2) return false
+            val startMin = sParts[0].toInt() * 60 + sParts[1].toInt()
+            val endMin = eParts[0].toInt() * 60 + eParts[1].toInt()
+            val cal = Calendar.getInstance()
+            val nowMin = cal.get(Calendar.HOUR_OF_DAY) * 60 + cal.get(Calendar.MINUTE)
+            if (startMin == endMin) return false
+            if (startMin < endMin) {
+                nowMin in startMin until endMin
+            } else {
+                // Overnight schedule (e.g. 22:00 to 07:00)
+                nowMin >= startMin || nowMin < endMin
+            }
+        } catch (_: Exception) {
+            false
+        }
     }
 
     override fun onServiceConnected() {
@@ -125,6 +143,7 @@ class KidSafeAccessibilityService : AccessibilityService() {
 
     private suspend fun checkAndEnforce(packageName: String) {
         try {
+        if (isIgnoredPackage(packageName)) return
         val db = AppDatabase.getInstance(applicationContext)
         var limit = db.activityDao().getAppLimit(packageName)
         if (limit == null && System.currentTimeMillis() - MonitorManager.lastLimitsSyncAt >= 10_000L) {
@@ -133,15 +152,19 @@ class KidSafeAccessibilityService : AccessibilityService() {
         }
         limit ?: return
 
-        if (!limit.isBlocked && !MonitorManager.isConsentGranted(applicationContext)) return
+        val now = System.currentTimeMillis()
+        val isTimeLockActive = limit.lockUntil > now
+        val isScheduleActive = isWithinScheduleWindow(limit.scheduleStart, limit.scheduleEnd)
+
+        if (!limit.isBlocked && !isTimeLockActive && !isScheduleActive && !MonitorManager.isConsentGranted(applicationContext)) return
 
         val prefs = applicationContext.getSharedPreferences("kidsafe_prefs", Context.MODE_PRIVATE)
         val tempUnlockUntil = prefs.getLong("temp_unlock_$packageName", 0L)
-        if (System.currentTimeMillis() < tempUnlockUntil) {
+        if (now < tempUnlockUntil) {
             return
         }
 
-        var usedMs = if (UsageCollector.granted(applicationContext)) {
+        var usedMs = if (limit.dailyLimitMinutes > 0 && UsageCollector.granted(applicationContext)) {
             UsageCollector.getPackageUsageTodayMs(applicationContext, packageName)
         } else {
             0L
@@ -168,9 +191,25 @@ class KidSafeAccessibilityService : AccessibilityService() {
         val usedMins = (usedMs / 60_000L).toInt()
         val isOverlimit = limit.dailyLimitMinutes > 0 && usedMs >= limit.dailyLimitMinutes * 60_000L
 
-        if (!limit.isBlocked && !isOverlimit) return
+        if (!limit.isBlocked && !isTimeLockActive && !isScheduleActive && !isOverlimit) return
 
-        val now = System.currentTimeMillis()
+        val reason = when {
+            limit.isBlocked -> "locked"
+            isTimeLockActive -> "timelock"
+            isScheduleActive -> "schedule"
+            else -> "overlimit"
+        }
+        val lockRemainingMins = if (isTimeLockActive) {
+            kotlin.math.max(1, ((limit.lockUntil - now + 59_999L) / 60_000L).toInt())
+        } else {
+            0
+        }
+        val scheduleWindow = if (isScheduleActive && !limit.scheduleStart.isNullOrBlank() && !limit.scheduleEnd.isNullOrBlank()) {
+            "${limit.scheduleStart} – ${limit.scheduleEnd}"
+        } else {
+            ""
+        }
+
         if (now - lastBlockedLaunchAt < 1200L) return
         lastBlockedLaunchAt = now
 
@@ -188,9 +227,11 @@ class KidSafeAccessibilityService : AccessibilityService() {
                         addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
                         putExtra(BlockedAppActivity.EXTRA_PACKAGE, packageName)
                         putExtra(BlockedAppActivity.EXTRA_APP_NAME, limit.appName.ifBlank { packageName })
-                        putExtra(BlockedAppActivity.EXTRA_REASON, if (limit.isBlocked) "locked" else "overlimit")
+                        putExtra(BlockedAppActivity.EXTRA_REASON, reason)
                         putExtra(BlockedAppActivity.EXTRA_USED_MINS, usedMins)
                         putExtra(BlockedAppActivity.EXTRA_LIMIT_MINS, limit.dailyLimitMinutes)
+                        putExtra(BlockedAppActivity.EXTRA_LOCK_REMAINING_MINS, lockRemainingMins)
+                        putExtra(BlockedAppActivity.EXTRA_SCHEDULE_WINDOW, scheduleWindow)
                     }
                     startActivity(blockIntent)
                 } catch (_: Exception) {

@@ -144,6 +144,7 @@ function mapChildRow(r) {
     lastSyncAt: Number(r.last_sync_at) || 0,
     syncRequestedAt: Number(r.sync_requested_at) || 0,
     dailyLimitMinutes: Number(r.daily_limit_minutes) || 120,
+    installedApps: Array.isArray(r.installed_apps_json) ? r.installed_apps_json : [],
     createdAt: Number(r.created_at) || 0
   };
 }
@@ -201,14 +202,32 @@ function mapReportRow(r) {
   };
 }
 
+function parseDailyLimitMinutes(val, fallback = 0) {
+  if (val === undefined || val === null || val === '') return fallback;
+  const n = Number(val);
+  if (!Number.isFinite(n) || n < 0) return fallback;
+  return Math.min(1440, Math.round(n));
+}
+
+function normalizeTimeWindow(val) {
+  if (val === undefined || val === null) return null;
+  const s = String(val).trim();
+  const m = /^([01]?\d|2[0-3]):([0-5]\d)$/.exec(s);
+  if (!m) return null;
+  return `${m[1].padStart(2, '0')}:${m[2]}`;
+}
+
 function mapLimitRow(r) {
   if (!r) return null;
   return {
     package: r.package,
     name: r.name,
     category: r.category || 'Other',
-    dailyLimitMinutes: Number(r.daily_limit_minutes) || 30,
-    isBlocked: !!r.is_blocked
+    dailyLimitMinutes: parseDailyLimitMinutes(r.daily_limit_minutes, 0),
+    isBlocked: !!r.is_blocked,
+    lockUntil: Number(r.lock_until) || 0,
+    scheduleStart: normalizeTimeWindow(r.schedule_start),
+    scheduleEnd: normalizeTimeWindow(r.schedule_end)
   };
 }
 
@@ -357,6 +376,7 @@ async function ensurePgReady() {
           created_at BIGINT DEFAULT 0
         );
         ALTER TABLE children ADD COLUMN IF NOT EXISTS sync_requested_at BIGINT DEFAULT 0;
+        ALTER TABLE children ADD COLUMN IF NOT EXISTS installed_apps_json JSONB NOT NULL DEFAULT '[]'::jsonb;
         CREATE INDEX IF NOT EXISTS idx_children_parent ON children (parent_id);
 
         CREATE TABLE IF NOT EXISTS devices (
@@ -412,10 +432,16 @@ async function ensurePgReady() {
           package TEXT NOT NULL,
           name TEXT NOT NULL DEFAULT '',
           category TEXT NOT NULL DEFAULT 'Other',
-          daily_limit_minutes INTEGER NOT NULL DEFAULT 30,
+          daily_limit_minutes INTEGER NOT NULL DEFAULT 0,
           is_blocked BOOLEAN NOT NULL DEFAULT FALSE,
+          lock_until BIGINT NOT NULL DEFAULT 0,
+          schedule_start TEXT DEFAULT NULL,
+          schedule_end TEXT DEFAULT NULL,
           PRIMARY KEY (child_id, package)
         );
+        ALTER TABLE app_limits ADD COLUMN IF NOT EXISTS lock_until BIGINT NOT NULL DEFAULT 0;
+        ALTER TABLE app_limits ADD COLUMN IF NOT EXISTS schedule_start TEXT DEFAULT NULL;
+        ALTER TABLE app_limits ADD COLUMN IF NOT EXISTS schedule_end TEXT DEFAULT NULL;
 
         CREATE TABLE IF NOT EXISTS alerts (
           id TEXT PRIMARY KEY,
@@ -842,6 +868,31 @@ async function requestChildSync(childId, timestamp = Date.now()) {
   return child;
 }
 
+async function setChildInstalledApps(childId, installedApps) {
+  if (!childId || !Array.isArray(installedApps)) return;
+  const cleanApps = installedApps
+    .filter(a => a && typeof a.package === 'string' && a.package.trim())
+    .slice(0, 400)
+    .map(a => ({
+      package: a.package.trim(),
+      name: String(a.name || a.package).trim(),
+      category: String(a.category || 'Other').trim()
+    }));
+
+  if (isPgActive()) {
+    await getPgPool().query(
+      'UPDATE children SET installed_apps_json = $2::jsonb WHERE id = $1',
+      [childId, JSON.stringify(cleanApps)]
+    );
+    return;
+  }
+  const child = memDb.children.find(c => c.id === childId);
+  if (child) {
+    child.installedApps = cleanApps;
+    await saveFallbackDb();
+  }
+}
+
 async function deleteChild(childId, parentId) {
   if (isPgActive()) {
     const client = await getPgPool().connect();
@@ -1189,38 +1240,79 @@ async function getLimitsForChild(childId) {
   return memDb.limits[childId] || [];
 }
 
+function normalizeLimitRecord(limit, categorizeFn) {
+  const cat = categorizeFn ? categorizeFn(limit.package) : { name: limit.package, category: 'Other' };
+  const schedStart = normalizeTimeWindow(limit.scheduleStart);
+  const schedEnd = normalizeTimeWindow(limit.scheduleEnd);
+  return {
+    package: limit.package,
+    name: limit.name || cat.name || limit.package,
+    category: limit.category || cat.category || 'Other',
+    dailyLimitMinutes: parseDailyLimitMinutes(limit.dailyLimitMinutes, 0),
+    isBlocked: Boolean(limit.isBlocked),
+    lockUntil: Math.max(0, Number(limit.lockUntil) || 0),
+    scheduleStart: schedStart && schedEnd ? schedStart : null,
+    scheduleEnd: schedStart && schedEnd ? schedEnd : null
+  };
+}
+
 async function upsertLimit(childId, limit) {
+  const norm = normalizeLimitRecord(limit);
   if (isPgActive()) {
     await getPgPool().query(
-      `INSERT INTO app_limits (child_id, package, name, category, daily_limit_minutes, is_blocked)
-       VALUES ($1,$2,$3,$4,$5,$6)
+      `INSERT INTO app_limits (child_id, package, name, category, daily_limit_minutes, is_blocked, lock_until, schedule_start, schedule_end)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
        ON CONFLICT (child_id, package) DO UPDATE SET
          name = COALESCE(NULLIF(EXCLUDED.name, ''), app_limits.name),
          category = COALESCE(NULLIF(EXCLUDED.category, ''), app_limits.category),
          daily_limit_minutes = EXCLUDED.daily_limit_minutes,
-         is_blocked = EXCLUDED.is_blocked`,
+         is_blocked = EXCLUDED.is_blocked,
+         lock_until = EXCLUDED.lock_until,
+         schedule_start = EXCLUDED.schedule_start,
+         schedule_end = EXCLUDED.schedule_end`,
       [
         childId,
-        limit.package,
-        limit.name || limit.package,
-        limit.category || 'Other',
-        Number(limit.dailyLimitMinutes) || 30,
-        Boolean(limit.isBlocked)
+        norm.package,
+        norm.name,
+        norm.category,
+        norm.dailyLimitMinutes,
+        norm.isBlocked,
+        norm.lockUntil,
+        norm.scheduleStart,
+        norm.scheduleEnd
       ]
     );
     return getLimitsForChild(childId);
   }
 
   if (!memDb.limits[childId]) memDb.limits[childId] = [];
-  const existing = memDb.limits[childId].find(l => l.package === limit.package);
+  const existing = memDb.limits[childId].find(l => l.package === norm.package);
   if (existing) {
-    if (limit.dailyLimitMinutes !== undefined) existing.dailyLimitMinutes = Number(limit.dailyLimitMinutes);
-    if (limit.isBlocked !== undefined) existing.isBlocked = Boolean(limit.isBlocked);
+    existing.name = norm.name || existing.name;
+    existing.category = norm.category || existing.category;
+    existing.dailyLimitMinutes = norm.dailyLimitMinutes;
+    existing.isBlocked = norm.isBlocked;
+    existing.lockUntil = norm.lockUntil;
+    existing.scheduleStart = norm.scheduleStart;
+    existing.scheduleEnd = norm.scheduleEnd;
   } else {
-    memDb.limits[childId].push(limit);
+    memDb.limits[childId].push(norm);
   }
   await saveFallbackDb();
   return memDb.limits[childId];
+}
+
+async function removeLimit(childId, pkg) {
+  if (!childId || !pkg) return getLimitsForChild(childId);
+  if (isPgActive()) {
+    await getPgPool().query('DELETE FROM app_limits WHERE child_id = $1 AND package = $2', [childId, pkg]);
+    return getLimitsForChild(childId);
+  }
+  if (Array.isArray(memDb.limits[childId])) {
+    memDb.limits[childId] = memDb.limits[childId].filter(l => l.package !== pkg);
+    await saveFallbackDb();
+  }
+  return memDb.limits[childId] || [];
 }
 
 async function replaceLimitsAndDailyLimit(childId, limitsArray, dailyLimitMinutes, categorizeFn) {
@@ -1234,20 +1326,26 @@ async function replaceLimitsAndDailyLimit(childId, limitsArray, dailyLimitMinute
       if (Array.isArray(limitsArray)) {
         for (const item of limitsArray) {
           if (!item || !item.package) continue;
-          const cat = categorizeFn(item.package);
+          const norm = normalizeLimitRecord(item, categorizeFn);
           await client.query(
-            `INSERT INTO app_limits (child_id, package, name, category, daily_limit_minutes, is_blocked)
-             VALUES ($1,$2,$3,$4,$5,$6)
+            `INSERT INTO app_limits (child_id, package, name, category, daily_limit_minutes, is_blocked, lock_until, schedule_start, schedule_end)
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
              ON CONFLICT (child_id, package) DO UPDATE SET
                daily_limit_minutes = EXCLUDED.daily_limit_minutes,
-               is_blocked = EXCLUDED.is_blocked`,
+               is_blocked = EXCLUDED.is_blocked,
+               lock_until = EXCLUDED.lock_until,
+               schedule_start = EXCLUDED.schedule_start,
+               schedule_end = EXCLUDED.schedule_end`,
             [
               childId,
-              item.package,
-              item.name || cat.name,
-              item.category || cat.category,
-              Number(item.dailyLimitMinutes) || 30,
-              Boolean(item.isBlocked)
+              norm.package,
+              norm.name,
+              norm.category,
+              norm.dailyLimitMinutes,
+              norm.isBlocked,
+              norm.lockUntil,
+              norm.scheduleStart,
+              norm.scheduleEnd
             ]
           );
         }
@@ -1270,19 +1368,16 @@ async function replaceLimitsAndDailyLimit(childId, limitsArray, dailyLimitMinute
     if (!memDb.limits[childId]) memDb.limits[childId] = [];
     for (const item of limitsArray) {
       if (!item || !item.package) continue;
-      const existing = memDb.limits[childId].find(l => l.package === item.package);
+      const norm = normalizeLimitRecord(item, categorizeFn);
+      const existing = memDb.limits[childId].find(l => l.package === norm.package);
       if (existing) {
-        if (item.dailyLimitMinutes !== undefined) existing.dailyLimitMinutes = Number(item.dailyLimitMinutes);
-        if (item.isBlocked !== undefined) existing.isBlocked = Boolean(item.isBlocked);
+        existing.dailyLimitMinutes = norm.dailyLimitMinutes;
+        existing.isBlocked = norm.isBlocked;
+        existing.lockUntil = norm.lockUntil;
+        existing.scheduleStart = norm.scheduleStart;
+        existing.scheduleEnd = norm.scheduleEnd;
       } else {
-        const cat = categorizeFn(item.package);
-        memDb.limits[childId].push({
-          package: item.package,
-          name: item.name || cat.name,
-          category: item.category || cat.category,
-          dailyLimitMinutes: Number(item.dailyLimitMinutes) || 30,
-          isBlocked: Boolean(item.isBlocked)
-        });
+        memDb.limits[childId].push(norm);
       }
     }
   }
@@ -1520,10 +1615,11 @@ async function restoreFullDatabase(body) {
           if (!Array.isArray(limList)) continue;
           for (const lim of limList) {
             if (!lim || !lim.package) continue;
+            const norm = normalizeLimitRecord(lim);
             await client.query(
-              `INSERT INTO app_limits (child_id, package, name, category, daily_limit_minutes, is_blocked)
-               VALUES ($1,$2,$3,$4,$5,$6) ON CONFLICT (child_id, package) DO NOTHING`,
-              [childId, lim.package, lim.name || lim.package, lim.category || 'Other', Number(lim.dailyLimitMinutes) || 30, !!lim.isBlocked]
+              `INSERT INTO app_limits (child_id, package, name, category, daily_limit_minutes, is_blocked, lock_until, schedule_start, schedule_end)
+               VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) ON CONFLICT (child_id, package) DO NOTHING`,
+              [childId, norm.package, norm.name, norm.category, norm.dailyLimitMinutes, norm.isBlocked, norm.lockUntil, norm.scheduleStart, norm.scheduleEnd]
             );
           }
         }
@@ -1629,6 +1725,7 @@ module.exports = {
   getChildById,
   upsertChild,
   requestChildSync,
+  setChildInstalledApps,
   deleteChild,
   syncMissingChildren,
   getDevicesByParent,
@@ -1646,6 +1743,7 @@ module.exports = {
   upsertReport,
   getLimitsForChild,
   upsertLimit,
+  removeLimit,
   replaceLimitsAndDailyLimit,
   getAlertsForChild,
   addAlertIfNotExists,

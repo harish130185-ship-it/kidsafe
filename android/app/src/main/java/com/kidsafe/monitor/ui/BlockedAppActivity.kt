@@ -46,9 +46,11 @@ class BlockedAppActivity : ComponentActivity() {
     companion object {
         const val EXTRA_PACKAGE = "extra_package"
         const val EXTRA_APP_NAME = "extra_app_name"
-        const val EXTRA_REASON = "extra_reason" // "locked" | "overlimit"
+        const val EXTRA_REASON = "extra_reason" // "locked" | "timelock" | "schedule" | "overlimit"
         const val EXTRA_USED_MINS = "extra_used_mins"
         const val EXTRA_LIMIT_MINS = "extra_limit_mins"
+        const val EXTRA_LOCK_REMAINING_MINS = "extra_lock_remaining_mins"
+        const val EXTRA_SCHEDULE_WINDOW = "extra_schedule_window"
     }
 
     private fun goHome() {
@@ -77,6 +79,8 @@ class BlockedAppActivity : ComponentActivity() {
         val reason = currentIntent?.getStringExtra(EXTRA_REASON).orEmpty().ifBlank { "locked" }
         val usedMins = currentIntent?.getIntExtra(EXTRA_USED_MINS, 0) ?: 0
         val limitMins = currentIntent?.getIntExtra(EXTRA_LIMIT_MINS, 0) ?: 0
+        val lockRemainingMins = currentIntent?.getIntExtra(EXTRA_LOCK_REMAINING_MINS, 0) ?: 0
+        val scheduleWindow = currentIntent?.getStringExtra(EXTRA_SCHEDULE_WINDOW).orEmpty()
 
         setContent {
             KidSafeTheme {
@@ -96,6 +100,8 @@ class BlockedAppActivity : ComponentActivity() {
                 }
 
                 val isOverlimit = reason == "overlimit"
+                val isTimerLock = reason == "timelock"
+                val isScheduleLock = reason == "schedule"
 
                 Surface(
                     modifier = Modifier.fillMaxSize(),
@@ -116,7 +122,7 @@ class BlockedAppActivity : ComponentActivity() {
                             contentAlignment = Alignment.Center
                         ) {
                             Icon(
-                                imageVector = if (isOverlimit) Icons.Default.HourglassDisabled else Icons.Default.Lock,
+                                imageVector = if (isOverlimit || isTimerLock || isScheduleLock) Icons.Default.HourglassDisabled else Icons.Default.Lock,
                                 contentDescription = "Locked",
                                 tint = DangerRed,
                                 modifier = Modifier.size(46.dp)
@@ -130,7 +136,12 @@ class BlockedAppActivity : ComponentActivity() {
                             shape = RoundedCornerShape(20.dp)
                         ) {
                             Text(
-                                text = if (isOverlimit) "DAILY TIME LIMIT REACHED" else "APP LOCKED BY PARENT",
+                                text = when {
+                                    isOverlimit -> "DAILY TIME LIMIT REACHED"
+                                    isTimerLock -> "TIME LOCK ACTIVE"
+                                    isScheduleLock -> "SCHEDULED LOCK WINDOW"
+                                    else -> "APP LOCKED BY PARENT"
+                                },
                                 color = DangerRed,
                                 fontSize = 11.sp,
                                 fontWeight = FontWeight.ExtraBold,
@@ -141,7 +152,12 @@ class BlockedAppActivity : ComponentActivity() {
                         Spacer(modifier = Modifier.height(14.dp))
 
                         Text(
-                            text = if (isOverlimit) "$appName Time Over" else "$appName is Locked",
+                            text = when {
+                                isOverlimit -> "$appName Time Over"
+                                isTimerLock -> "$appName Time Locked"
+                                isScheduleLock -> "$appName Paused Now"
+                                else -> "$appName is Locked"
+                            },
                             fontSize = 24.sp,
                             fontWeight = FontWeight.ExtraBold,
                             color = MaterialTheme.colorScheme.onBackground,
@@ -151,10 +167,11 @@ class BlockedAppActivity : ComponentActivity() {
                         Spacer(modifier = Modifier.height(10.dp))
 
                         Text(
-                            text = if (isOverlimit) {
-                                "Today's ${limitMins}m daily limit for $appName has been reached (${usedMins}m used). Access is paused until tomorrow or unlocked by a parent."
-                            } else {
-                                "Your parent has temporarily locked $appName on this device. Take a break or ask your parent to unlock it from the KidSafe dashboard."
+                            text = when {
+                                isOverlimit -> "Today's ${limitMins}m daily limit for $appName has been reached (${usedMins}m used). Access is paused until tomorrow or unlocked by a parent."
+                                isTimerLock -> "$appName is under a timed lock by your parent. It will unlock automatically in about ${lockRemainingMins.coerceAtLeast(1)} minute(s)."
+                                isScheduleLock -> "$appName is paused during your parent's scheduled time window${if (scheduleWindow.isNotBlank()) " ($scheduleWindow)" else ""}."
+                                else -> "Your parent has locked $appName on this device. Take a break or ask your parent to unlock it from the KidSafe Parent Console."
                             },
                             fontSize = 14.sp,
                             color = MutedText,
