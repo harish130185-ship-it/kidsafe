@@ -55,6 +55,11 @@ data class LimitsResponse(
     @SerializedName("limits") val limits: List<RemoteLimitItem> = emptyList(),
     @SerializedName("availableApps") val availableApps: List<InstalledAppInfo> = emptyList(),
     @SerializedName("dailyLimitMinutes") val dailyLimitMinutes: Int = 120,
+    @SerializedName("preventUninstall") val preventUninstall: Boolean = false,
+    @SerializedName("mpinEnabled") val mpinEnabled: Boolean = false,
+    @SerializedName("mpinSalt") val mpinSalt: String = "",
+    @SerializedName("mpinHash") val mpinHash: String = "",
+    @SerializedName("mpinUpdatedAt") val mpinUpdatedAt: Long = 0L,
     @SerializedName("serverTime") val serverTime: Long = 0L
 )
 
@@ -124,7 +129,9 @@ data class DirectLinkRequest(
 data class ParentProfileDto(
     @SerializedName("id") val id: String = "",
     @SerializedName("name") val name: String = "",
-    @SerializedName("email") val email: String = ""
+    @SerializedName("email") val email: String = "",
+    @SerializedName("mpinEnabled") val mpinEnabled: Boolean = false,
+    @SerializedName("mpinUpdatedAt") val mpinUpdatedAt: Long = 0L
 )
 
 data class PasswordLoginRequest(
@@ -155,7 +162,8 @@ data class ChildDto(
     @SerializedName("batteryLevel") val batteryLevel: Int? = null,
     @SerializedName("isOnline") val isOnline: Boolean = false,
     @SerializedName("lastSyncAt") val lastSyncAt: Long = 0L,
-    @SerializedName("dailyLimitMinutes") val dailyLimitMinutes: Int = 120
+    @SerializedName("dailyLimitMinutes") val dailyLimitMinutes: Int = 120,
+    @SerializedName("preventUninstall") val preventUninstall: Boolean = false
 )
 
 data class ChildrenResponse(
@@ -202,6 +210,46 @@ data class DevicePingResponse(
     @SerializedName("syncRequestedAt") val syncRequestedAt: Long = 0L,
     @SerializedName("lastSyncAt") val lastSyncAt: Long = 0L,
     @SerializedName("shouldSyncNow") val shouldSyncNow: Boolean = false
+)
+
+data class SetParentMpinRequest(
+    @SerializedName("mpin") val mpin: String? = null,
+    @SerializedName("generate") val generate: Boolean = false,
+    @SerializedName("length") val length: Int = 4,
+    @SerializedName("action") val action: String? = null
+)
+
+data class SetParentMpinResponse(
+    @SerializedName("ok") val ok: Boolean = false,
+    @SerializedName("mpin") val mpin: String? = null,
+    @SerializedName("mpinEnabled") val mpinEnabled: Boolean = false,
+    @SerializedName("mpinUpdatedAt") val mpinUpdatedAt: Long = 0L,
+    @SerializedName("error") val error: String? = null
+)
+
+data class DeviceMpinUnlockRequest(
+    @SerializedName("package") val packageName: String? = null,
+    @SerializedName("mpin") val mpin: String,
+    @SerializedName("mode") val mode: String = "temp_15m"
+)
+
+data class DeviceMpinUnlockResponse(
+    @SerializedName("ok") val ok: Boolean = false,
+    @SerializedName("mode") val mode: String = "temp_15m",
+    @SerializedName("limits") val limits: List<RemoteLimitItem> = emptyList(),
+    @SerializedName("serverTime") val serverTime: Long = 0L,
+    @SerializedName("error") val error: String? = null
+)
+
+data class UpdateChildSecurityRequest(
+    @SerializedName("childId") val childId: String,
+    @SerializedName("preventUninstall") val preventUninstall: Boolean
+)
+
+data class UpdateChildSecurityResponse(
+    @SerializedName("ok") val ok: Boolean = false,
+    @SerializedName("child") val child: ChildDto? = null,
+    @SerializedName("error") val error: String? = null
 )
 
 interface KidSafeApiService {
@@ -268,6 +316,24 @@ interface KidSafeApiService {
 
     @GET("api/app-version")
     suspend fun checkAppVersion(): Response<AppVersionResponse>
+
+    @POST("api/device/mpin-unlock")
+    suspend fun deviceMpinUnlock(
+        @Header("Authorization") bearerToken: String,
+        @Body request: DeviceMpinUnlockRequest
+    ): Response<DeviceMpinUnlockResponse>
+
+    @POST("api/parent/mpin")
+    suspend fun setParentMpin(
+        @Header("Authorization") bearerToken: String,
+        @Body request: SetParentMpinRequest
+    ): Response<SetParentMpinResponse>
+
+    @POST("api/children/security")
+    suspend fun updateChildSecurity(
+        @Header("Authorization") bearerToken: String,
+        @Body request: UpdateChildSecurityRequest
+    ): Response<UpdateChildSecurityResponse>
 }
 
 object ApiClient {

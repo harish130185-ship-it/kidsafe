@@ -3,6 +3,7 @@ package com.kidsafe.monitor.service
 import android.Manifest
 import android.app.ActivityManager
 import android.app.AlarmManager
+import android.app.admin.DevicePolicyManager
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -381,6 +382,117 @@ object MonitorManager {
         }
     }
 
+    fun isDeviceAdminEnabled(context: Context): Boolean {
+        return try {
+            val dpm = context.getSystemService(Context.DEVICE_POLICY_SERVICE) as? DevicePolicyManager
+                ?: return false
+            dpm.isAdminActive(ComponentName(context, KidSafeDeviceAdminReceiver::class.java))
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    fun openDeviceAdminActivation(context: Context) {
+        try {
+            val adminComponent = ComponentName(context, KidSafeDeviceAdminReceiver::class.java)
+            val intent = Intent(DevicePolicyManager.ACTION_ADD_DEVICE_ADMIN).apply {
+                putExtra(DevicePolicyManager.EXTRA_DEVICE_ADMIN, adminComponent)
+                putExtra(
+                    DevicePolicyManager.EXTRA_ADD_EXPLANATION,
+                    "Optional KidSafe Uninstall Guard (Dedicated Child Phone Only). Prevents uninstalling KidSafe or disabling protection without Parent MPIN / Password."
+                )
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            context.startActivity(intent)
+        } catch (_: Exception) {
+            openAppInfoSettings(context)
+        }
+    }
+
+    fun setLocalPreventUninstall(context: Context, enabled: Boolean) {
+        context.getSharedPreferences("kidsafe_prefs", Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean("prevent_uninstall", enabled)
+            .apply()
+    }
+
+    fun isUninstallProtectionActive(context: Context): Boolean {
+        val prefs = context.getSharedPreferences("kidsafe_prefs", Context.MODE_PRIVATE)
+        return prefs.getBoolean("prevent_uninstall", false)
+    }
+
+    fun hasLocalMpin(context: Context): Boolean {
+        val prefs = context.getSharedPreferences("kidsafe_prefs", Context.MODE_PRIVATE)
+        if (!prefs.getBoolean("parent_mpin_enabled", false)) return false
+        val salt = SecurePrefs.getSecret(context, "parent_mpin_salt").trim()
+        val hash = SecurePrefs.getSecret(context, "parent_mpin_hash").trim()
+        return salt.isNotBlank() && hash.isNotBlank()
+    }
+
+    fun saveLocalMpinFromPlain(context: Context, plainMpin: String) {
+        val clean = plainMpin.trim()
+        if (!Regex("^\\d{4,6}$").matches(clean)) return
+        val salt = UUID.randomUUID().toString().replace("-", "").take(16)
+        val hash = sha256("$salt:$clean")
+        saveSyncedMpin(context, true, salt, hash)
+    }
+
+    fun saveSyncedMpin(context: Context, enabled: Boolean, salt: String?, hash: String?) {
+        val prefs = context.getSharedPreferences("kidsafe_prefs", Context.MODE_PRIVATE)
+        if (enabled && !salt.isNullOrBlank() && !hash.isNullOrBlank()) {
+            prefs.edit().putBoolean("parent_mpin_enabled", true).apply()
+            SecurePrefs.putSecret(context, "parent_mpin_salt", salt.trim())
+            SecurePrefs.putSecret(context, "parent_mpin_hash", hash.trim())
+        } else {
+            clearLocalMpin(context)
+        }
+    }
+
+    fun clearLocalMpin(context: Context) {
+        context.getSharedPreferences("kidsafe_prefs", Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean("parent_mpin_enabled", false)
+            .apply()
+        SecurePrefs.putSecret(context, "parent_mpin_salt", "")
+        SecurePrefs.putSecret(context, "parent_mpin_hash", "")
+    }
+
+    fun verifyLocalMpin(context: Context, pin: String): Boolean {
+        val clean = pin.trim()
+        if (!Regex("^\\d{4,6}$").matches(clean)) return false
+        val prefs = context.getSharedPreferences("kidsafe_prefs", Context.MODE_PRIVATE)
+        if (!prefs.getBoolean("parent_mpin_enabled", false)) return false
+        val salt = SecurePrefs.getSecret(context, "parent_mpin_salt").trim()
+        val hash = SecurePrefs.getSecret(context, "parent_mpin_hash").trim()
+        if (salt.isBlank() || hash.isBlank()) return false
+        return sha256("$salt:$clean").equals(hash, ignoreCase = true)
+    }
+
+    suspend fun applyRemoteLimitsToLocalDb(
+        context: Context,
+        remoteLimits: List<RemoteLimitItem>,
+        serverTime: Long = 0L
+    ) {
+        val localNow = System.currentTimeMillis()
+        val serverOffset = if (serverTime > 0L) (localNow - serverTime) else 0L
+        val limitsEntities = remoteLimits
+            .filter { !UsageCollector.isProtectedEssentialPackage(context, it.packageName) }
+            .map {
+                val adjustedLockUntil = if (it.lockUntil > 0L) (it.lockUntil + serverOffset).coerceAtLeast(0L) else 0L
+                com.kidsafe.monitor.data.local.AppLimitEntity(
+                    packageName = it.packageName,
+                    appName = it.name,
+                    category = it.category,
+                    dailyLimitMinutes = it.dailyLimitMinutes.coerceAtLeast(0),
+                    isBlocked = it.isBlocked,
+                    lockUntil = adjustedLockUntil,
+                    scheduleStart = it.scheduleStart,
+                    scheduleEnd = it.scheduleEnd
+                )
+            }
+        AppDatabase.getInstance(context).activityDao().replaceAppLimits(limitsEntities)
+    }
+
     fun isConsentGranted(context: Context): Boolean {
         return context.getSharedPreferences("kidsafe_prefs", Context.MODE_PRIVATE)
             .getBoolean("guardian_consent_granted", false)
@@ -588,24 +700,9 @@ object MonitorManager {
             if (limitsRes.isSuccessful && limitsRes.body() != null) {
                 setDeviceRevoked(context, false)
                 val resBody = limitsRes.body()!!
-                val localNow = System.currentTimeMillis()
-                val serverOffset = if (resBody.serverTime > 0L) (localNow - resBody.serverTime) else 0L
-                val limitsEntities = resBody.limits
-                    .filter { !UsageCollector.isProtectedEssentialPackage(context, it.packageName) }
-                    .map {
-                        val adjustedLockUntil = if (it.lockUntil > 0L) (it.lockUntil + serverOffset).coerceAtLeast(0L) else 0L
-                        com.kidsafe.monitor.data.local.AppLimitEntity(
-                            packageName = it.packageName,
-                            appName = it.name,
-                            category = it.category,
-                            dailyLimitMinutes = it.dailyLimitMinutes.coerceAtLeast(0),
-                            isBlocked = it.isBlocked,
-                            lockUntil = adjustedLockUntil,
-                            scheduleStart = it.scheduleStart,
-                            scheduleEnd = it.scheduleEnd
-                        )
-                    }
-                AppDatabase.getInstance(context).activityDao().replaceAppLimits(limitsEntities)
+                setLocalPreventUninstall(context, resBody.preventUninstall)
+                saveSyncedMpin(context, resBody.mpinEnabled, resBody.mpinSalt, resBody.mpinHash)
+                applyRemoteLimitsToLocalDb(context, resBody.limits, resBody.serverTime)
                 lastLimitsSyncAt = System.currentTimeMillis()
                 true
             } else {

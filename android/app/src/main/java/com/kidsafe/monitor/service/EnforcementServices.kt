@@ -16,14 +16,13 @@ import java.util.Calendar
 import kotlinx.coroutines.*
 import org.json.JSONObject
 
+/**
+ * Optional Device Admin Receiver (Dedicated Child Phone Only).
+ * Prevents unapproved uninstall while activated.
+ */
 class KidSafeDeviceAdminReceiver : DeviceAdminReceiver() {
-    override fun onEnabled(context: Context, intent: Intent) {
-        super.onEnabled(context, intent)
-        Toast.makeText(context, "KidSafe protection enabled with guardian authority", Toast.LENGTH_SHORT).show()
-    }
-
     override fun onDisableRequested(context: Context, intent: Intent): CharSequence {
-        return "Disabling device administrator will stop parental monitoring protection. Enter guardian password to proceed."
+        return "KidSafe Uninstall Guard is active. Enter your Parent MPIN or Password to allow removal."
     }
 }
 
@@ -114,10 +113,84 @@ class KidSafeAccessibilityService : AccessibilityService() {
         }
     }
 
+    private fun isTamperProtectionTarget(event: AccessibilityEvent, packageName: String): Boolean {
+        if (!MonitorManager.isUninstallProtectionActive(applicationContext)) return false
+        val prefs = applicationContext.getSharedPreferences("kidsafe_prefs", Context.MODE_PRIVATE)
+        if (System.currentTimeMillis() < prefs.getLong("temp_unlock_tamper", 0L)) return false
+
+        val pkgLower = packageName.lowercase()
+        val clsLower = event.className?.toString()?.lowercase().orEmpty()
+        val eventTextJoined = try {
+            event.text?.joinToString(" ")?.lowercase().orEmpty()
+        } catch (_: Exception) {
+            ""
+        }
+
+        // 1. Package installer uninstall screen targeting KidSafe
+        val isPackageInstaller = pkgLower.contains("packageinstaller") ||
+            pkgLower == "com.miui.packageinstaller" ||
+            pkgLower == "com.samsung.android.packageinstaller"
+        if (isPackageInstaller) {
+            val isUninstallScreen = clsLower.contains("uninstall") ||
+                eventTextJoined.contains("uninstall") ||
+                eventTextJoined.contains("delete")
+            val mentionsKidSafe = eventTextJoined.contains("kidsafe") ||
+                eventTextJoined.contains("kid safe")
+            if (isUninstallScreen && mentionsKidSafe) return true
+        }
+
+        // 2. Settings -> Device Admin deactivation screen (only once Device Admin is already enabled)
+        if (MonitorManager.isDeviceAdminEnabled(applicationContext) &&
+            (pkgLower == "com.android.settings" || pkgLower.contains("settings"))
+        ) {
+            val isDeviceAdminScreen = clsLower.contains("deviceadmin") ||
+                clsLower.contains("devicepolicy") ||
+                eventTextJoined.contains("device admin") ||
+                (eventTextJoined.contains("deactivate") && eventTextJoined.contains("kidsafe"))
+            if (isDeviceAdminScreen &&
+                (eventTextJoined.isBlank() || eventTextJoined.contains("kidsafe") || eventTextJoined.contains("device admin"))
+            ) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private fun launchTamperBlockScreen() {
+        val now = System.currentTimeMillis()
+        if (now - lastBlockedLaunchAt < 1200L) return
+        lastBlockedLaunchAt = now
+        lastForegroundPackage = ""
+        Handler(Looper.getMainLooper()).post {
+            performGlobalAction(GLOBAL_ACTION_HOME)
+            Handler(Looper.getMainLooper()).postDelayed({
+                try {
+                    val blockIntent = Intent(applicationContext, BlockedAppActivity::class.java).apply {
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                        putExtra(BlockedAppActivity.EXTRA_PACKAGE, "com.kidsafe.monitor.tamper_guard")
+                        putExtra(BlockedAppActivity.EXTRA_APP_NAME, "KidSafe Uninstall & Admin Guard")
+                        putExtra(BlockedAppActivity.EXTRA_REASON, "tamper")
+                    }
+                    startActivity(blockIntent)
+                } catch (_: Exception) {
+                    Toast.makeText(
+                        applicationContext,
+                        "KidSafe Uninstall Guard requires Parent MPIN / Password",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }
+            }, 120L)
+        }
+    }
+
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         try {
             if (event?.eventType != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) return
             val packageName = event.packageName?.toString() ?: return
+            if (isTamperProtectionTarget(event, packageName)) {
+                launchTamperBlockScreen()
+                return
+            }
             if (packageName == applicationContext.packageName ||
                 packageName.contains("launcher", ignoreCase = true) ||
                 packageName == "com.miui.home"

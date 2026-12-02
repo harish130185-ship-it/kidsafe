@@ -606,6 +606,7 @@ function renderDashboard(data) {
     if (parentEmailElem) {
       parentEmailElem.textContent = parent.email || parent.displayPhone || parent.phone || 'guardian@email.com';
     }
+    updateMpinStatusUi(parent);
 
     // --- PERSISTENCE SYNC ---
     const parentId = parent.id;
@@ -646,6 +647,7 @@ function renderDashboard(data) {
   if (!child || state.children.length === 0) {
     state.currentChildId = null;
     state.currentChildName = '';
+    updateChildSecurityUi(null);
     renderChildSwitcher([], null);
     $('childAvatarLarge').textContent = '+';
     $('childNameHeader').textContent = 'No Child Connected';
@@ -713,6 +715,7 @@ function renderDashboard(data) {
   $('deviceBatteryText').textContent = `🔋 ${validBat || '--%'}`;
   const lastSyncTs = child.lastSyncAt || child.lastSync || 0;
   updateSyncBadge(true, lastSyncTs);
+  updateChildSecurityUi(child);
 
   if (summary.isPreservedUsage) {
     const pill = $('deviceOnlinePill');
@@ -1885,6 +1888,140 @@ function startPairingCountdown(expiresAt) {
 
 
 // --- SETTINGS ---
+function updateMpinStatusUi(parent) {
+  const badge = $('mpinStatusBadge');
+  const clearBtn = $('clearMpinBtn');
+  if (!badge) return;
+  if (parent && parent.mpinEnabled) {
+    badge.className = 'status-pill ok';
+    badge.textContent = '● Active (4–6 Digit PIN)';
+    if (clearBtn) clearBtn.style.display = 'inline-flex';
+  } else {
+    badge.className = 'status-pill pending';
+    badge.textContent = 'Not Set';
+    if (clearBtn) clearBtn.style.display = 'none';
+  }
+}
+
+function updateChildSecurityUi(child) {
+  const check = $('preventUninstallCheck');
+  const badge = $('childSecurityStatusBadge');
+  if (!check || !badge) return;
+  if (!child) {
+    check.checked = false;
+    check.disabled = true;
+    badge.className = 'status-pill';
+    badge.style.background = 'var(--bg)';
+    badge.style.color = 'var(--text-muted)';
+    badge.textContent = 'No Child';
+    return;
+  }
+  check.disabled = false;
+  if (document.activeElement !== check && !state._securityUpdateInFlight) {
+    check.checked = Boolean(child.preventUninstall);
+  }
+  if (child.preventUninstall) {
+    badge.className = 'status-pill ok';
+    badge.style.background = '';
+    badge.style.color = '';
+    badge.textContent = '🛡️ Protected';
+  } else {
+    badge.className = 'status-pill';
+    badge.style.background = 'var(--bg)';
+    badge.style.color = 'var(--text-muted)';
+    badge.textContent = 'Off';
+  }
+}
+
+async function saveParentMpinPayload(payload) {
+  const res = await api('/api/parent/mpin', {
+    method: 'POST',
+    body: JSON.stringify(payload)
+  });
+  const banner = $('generatedMpinBanner');
+  const valEl = $('generatedMpinValue');
+  if (res.mpinEnabled && res.mpin) {
+    if (banner && valEl) {
+      valEl.textContent = res.mpin;
+      banner.style.display = 'flex';
+    }
+    showToast(`Parent MPIN (${res.mpin}) saved & synced to child devices!`, 'success');
+  } else if (res.mpinEnabled) {
+    if (banner) banner.style.display = 'none';
+    showToast('Parent MPIN updated & synced!', 'success');
+  } else {
+    if (banner) banner.style.display = 'none';
+    showToast('Parent MPIN disabled.', 'info');
+  }
+  updateMpinStatusUi({ mpinEnabled: res.mpinEnabled });
+  api(dashboardUrl(state.currentChildId)).then(renderDashboard).catch(() => {});
+}
+
+if ($('saveMpinBtn')) {
+  $('saveMpinBtn').onclick = async () => {
+    const raw = String($('mpinCustomInput')?.value || '').trim();
+    if (!/^\d{4,6}$/.test(raw)) {
+      showToast('Please enter a numeric 4 to 6 digit MPIN', 'error');
+      return;
+    }
+    try {
+      await saveParentMpinPayload({ mpin: raw });
+      if ($('mpinCustomInput')) $('mpinCustomInput').value = '';
+    } catch (err) {
+      showToast(err.message || 'Failed to save MPIN', 'error');
+    }
+  };
+}
+
+if ($('generateMpinBtn')) {
+  $('generateMpinBtn').onclick = async () => {
+    try {
+      await saveParentMpinPayload({ generate: true, length: 4 });
+      if ($('mpinCustomInput')) $('mpinCustomInput').value = '';
+    } catch (err) {
+      showToast(err.message || 'Failed to generate MPIN', 'error');
+    }
+  };
+}
+
+if ($('clearMpinBtn')) {
+  $('clearMpinBtn').onclick = async () => {
+    if (!confirm('Disable Parent Quick MPIN? Child devices will require Email + Password to unlock.')) return;
+    try {
+      await saveParentMpinPayload({ action: 'clear' });
+    } catch (err) {
+      showToast(err.message || 'Failed to disable MPIN', 'error');
+    }
+  };
+}
+
+if ($('preventUninstallCheck')) {
+  $('preventUninstallCheck').onchange = async (e) => {
+    if (!state.currentChildId) return;
+    const enabled = Boolean(e.target.checked);
+    state._securityUpdateInFlight = true;
+    try {
+      const res = await api('/api/children/security', {
+        method: 'POST',
+        body: JSON.stringify({ childId: state.currentChildId, preventUninstall: enabled })
+      });
+      updateChildSecurityUi(res.child || { preventUninstall: enabled });
+      showToast(
+        enabled
+          ? '🛡️ Anti-Uninstall Protection enabled for child phone! Activate Device Admin in Child Setup.'
+          : 'Anti-Uninstall Protection turned off.',
+        enabled ? 'success' : 'info'
+      );
+      api(dashboardUrl(state.currentChildId)).then(renderDashboard).catch(() => {});
+    } catch (err) {
+      e.target.checked = !enabled;
+      showToast(err.message || 'Failed to update security setting', 'error');
+    } finally {
+      state._securityUpdateInFlight = false;
+    }
+  };
+}
+
 $('saveRetentionBtn').onclick = async () => {
   const selected = document.querySelector('input[name="retentionOption"]:checked')?.value || '30';
   try {
@@ -2042,6 +2179,6 @@ setLanguage(state.lang);
 document.addEventListener('click', (e) => {
   const btn = e.target.closest('a[href*="/download/apk"], a[href*="KidSafe-Monitor.apk"], #downloadApkHeaderBtn');
   if (btn) {
-    showToast('📥 Starting download: KidSafe-Monitor.apk (v1.2.0)... Check your downloads!', 'success');
+    showToast('📥 Starting download: KidSafe-Monitor.apk (v1.3.0)... Check your downloads!', 'success');
   }
 });

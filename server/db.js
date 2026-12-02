@@ -125,6 +125,9 @@ function mapParentRow(r) {
     salt: r.salt || undefined,
     passwordHash: r.password_hash || undefined,
     totpSecret: r.totp_secret || undefined,
+    mpinSalt: r.mpin_salt || undefined,
+    mpinHash: r.mpin_hash || undefined,
+    mpinUpdatedAt: Number(r.mpin_updated_at) || 0,
     createdAt: Number(r.created_at) || 0
   };
 }
@@ -144,6 +147,7 @@ function mapChildRow(r) {
     lastSyncAt: Number(r.last_sync_at) || 0,
     syncRequestedAt: Number(r.sync_requested_at) || 0,
     dailyLimitMinutes: Number(r.daily_limit_minutes) || 120,
+    preventUninstall: !!r.prevent_uninstall,
     installedApps: Array.isArray(r.installed_apps_json) ? r.installed_apps_json : [],
     createdAt: Number(r.created_at) || 0
   };
@@ -355,8 +359,14 @@ async function ensurePgReady() {
           salt TEXT DEFAULT '',
           password_hash TEXT DEFAULT '',
           totp_secret TEXT DEFAULT '',
+          mpin_salt TEXT DEFAULT '',
+          mpin_hash TEXT DEFAULT '',
+          mpin_updated_at BIGINT DEFAULT 0,
           created_at BIGINT NOT NULL DEFAULT 0
         );
+        ALTER TABLE parents ADD COLUMN IF NOT EXISTS mpin_salt TEXT DEFAULT '';
+        ALTER TABLE parents ADD COLUMN IF NOT EXISTS mpin_hash TEXT DEFAULT '';
+        ALTER TABLE parents ADD COLUMN IF NOT EXISTS mpin_updated_at BIGINT DEFAULT 0;
         CREATE INDEX IF NOT EXISTS idx_parents_email ON parents (LOWER(email));
         CREATE INDEX IF NOT EXISTS idx_parents_phone ON parents (phone);
 
@@ -373,10 +383,12 @@ async function ensurePgReady() {
           last_sync_at BIGINT DEFAULT 0,
           sync_requested_at BIGINT DEFAULT 0,
           daily_limit_minutes INTEGER DEFAULT 120,
+          prevent_uninstall BOOLEAN NOT NULL DEFAULT FALSE,
           created_at BIGINT DEFAULT 0
         );
         ALTER TABLE children ADD COLUMN IF NOT EXISTS sync_requested_at BIGINT DEFAULT 0;
         ALTER TABLE children ADD COLUMN IF NOT EXISTS installed_apps_json JSONB NOT NULL DEFAULT '[]'::jsonb;
+        ALTER TABLE children ADD COLUMN IF NOT EXISTS prevent_uninstall BOOLEAN NOT NULL DEFAULT FALSE;
         CREATE INDEX IF NOT EXISTS idx_children_parent ON children (parent_id);
 
         CREATE TABLE IF NOT EXISTS devices (
@@ -891,6 +903,41 @@ async function setChildInstalledApps(childId, installedApps) {
     child.installedApps = cleanApps;
     await saveFallbackDb();
   }
+}
+
+async function setParentMpin(parentId, mpinSalt, mpinHash, mpinUpdatedAt = Date.now()) {
+  if (!parentId) return null;
+  if (isPgActive()) {
+    const res = await getPgPool().query(
+      'UPDATE parents SET mpin_salt = $2, mpin_hash = $3, mpin_updated_at = $4 WHERE id = $1 RETURNING *',
+      [parentId, mpinSalt || '', mpinHash || '', Number(mpinUpdatedAt) || 0]
+    );
+    return mapParentRow(res.rows[0]);
+  }
+  const p = memDb.parents.find(x => x.id === parentId);
+  if (!p) return null;
+  p.mpinSalt = mpinSalt || '';
+  p.mpinHash = mpinHash || '';
+  p.mpinUpdatedAt = Number(mpinUpdatedAt) || 0;
+  await saveFallbackDb();
+  return p;
+}
+
+async function setChildPreventUninstall(childId, enabled) {
+  if (!childId) return null;
+  const flag = Boolean(enabled);
+  if (isPgActive()) {
+    const res = await getPgPool().query(
+      'UPDATE children SET prevent_uninstall = $2 WHERE id = $1 RETURNING *',
+      [childId, flag]
+    );
+    return mapChildRow(res.rows[0]);
+  }
+  const child = memDb.children.find(c => c.id === childId);
+  if (!child) return null;
+  child.preventUninstall = flag;
+  await saveFallbackDb();
+  return child;
 }
 
 async function deleteChild(childId, parentId) {
@@ -1721,11 +1768,13 @@ module.exports = {
   getFirstParent,
   ensureParentExists,
   upsertParent,
+  setParentMpin,
   getChildrenByParent,
   getChildById,
   upsertChild,
   requestChildSync,
   setChildInstalledApps,
+  setChildPreventUninstall,
   deleteChild,
   syncMissingChildren,
   getDevicesByParent,

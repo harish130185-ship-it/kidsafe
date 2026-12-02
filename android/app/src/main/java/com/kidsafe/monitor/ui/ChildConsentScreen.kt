@@ -55,7 +55,12 @@ fun ChildConsentScreen(
     val coroutineScope = rememberCoroutineScope()
 
     // Guardian Authentication Gate State
-    var isGuardianUnlocked by remember { mutableStateOf(false) }
+    var isGuardianUnlocked by remember {
+        mutableStateOf(System.currentTimeMillis() < prefs.getLong("temp_mpin_unlock_mode_until", 0L))
+    }
+    val hasLocalMpin = remember { MonitorManager.hasLocalMpin(context) }
+    var useMpinGate by remember { mutableStateOf(hasLocalMpin) }
+    var mpinInput by remember { mutableStateOf("") }
     var loginEmail by remember {
         mutableStateOf(prefs.getString("parent_email", "") ?: "")
     }
@@ -70,6 +75,8 @@ fun ChildConsentScreen(
     var hasAccessibilityAccess by remember { mutableStateOf(MonitorManager.isAccessibilityServiceEnabled(context)) }
     var hasOverlayAccess by remember { mutableStateOf(Settings.canDrawOverlays(context)) }
     var hasBatteryUnrestricted by remember { mutableStateOf(MonitorManager.isBatteryStepSatisfied(context)) }
+    var hasDeviceAdmin by remember { mutableStateOf(MonitorManager.isDeviceAdminEnabled(context)) }
+    var isTamperGuardEnabled by remember { mutableStateOf(MonitorManager.isUninstallProtectionActive(context)) }
     var serverUrl by remember { mutableStateOf(prefs.getString("server_url", "https://kidsafe.railplus.in") ?: "https://kidsafe.railplus.in") }
     var deviceToken by remember { mutableStateOf(SecurePrefs.getSecret(context, "device_token")) }
     var pairedChildName by remember { mutableStateOf(prefs.getString("child_name", "Not Paired") ?: "Not Paired") }
@@ -78,6 +85,7 @@ fun ChildConsentScreen(
     // Prominent Disclosure Dialogs (Google Play Store Policy Requirement)
     var showUsageDisclosureDialog by remember { mutableStateOf(false) }
     var showAccessibilityDisclosureDialog by remember { mutableStateOf(false) }
+    var showDeviceAdminDisclosureDialog by remember { mutableStateOf(false) }
 
     val lifecycleOwner = LocalLifecycleOwner.current
     DisposableEffect(lifecycleOwner) {
@@ -87,6 +95,12 @@ fun ChildConsentScreen(
                 hasAccessibilityAccess = MonitorManager.isAccessibilityServiceEnabled(context)
                 hasOverlayAccess = Settings.canDrawOverlays(context)
                 hasBatteryUnrestricted = MonitorManager.isBatteryStepSatisfied(context)
+                val adminNow = MonitorManager.isDeviceAdminEnabled(context)
+                hasDeviceAdmin = adminNow
+                if (adminNow && !MonitorManager.isUninstallProtectionActive(context)) {
+                    MonitorManager.setLocalPreventUninstall(context, true)
+                }
+                isTamperGuardEnabled = MonitorManager.isUninstallProtectionActive(context)
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -177,120 +191,199 @@ fun ChildConsentScreen(
                     modifier = Modifier.padding(20.dp),
                     verticalArrangement = Arrangement.spacedBy(14.dp)
                 ) {
-                    OutlinedTextField(
-                        value = loginEmail,
-                        onValueChange = { loginEmail = it },
-                        label = { Text("Parent Email") },
-                        placeholder = { Text("parent@example.com") },
-                        leadingIcon = {
-                            Icon(Icons.Default.Email, contentDescription = null, tint = IndigoPrimary)
-                        },
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email),
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth()
-                    )
-
-                    OutlinedTextField(
-                        value = loginPassword,
-                        onValueChange = {
-                            loginPassword = it
-                            if (loginError != null) loginError = null
-                        },
-                        label = { Text("Parent Password") },
-                        leadingIcon = {
-                            Icon(Icons.Default.VpnKey, contentDescription = null, tint = IndigoPrimary)
-                        },
-                        trailingIcon = {
-                            IconButton(onClick = { isPasswordVisible = !isPasswordVisible }) {
-                                Icon(
-                                    imageVector = if (isPasswordVisible) Icons.Default.VisibilityOff else Icons.Default.Visibility,
-                                    contentDescription = if (isPasswordVisible) "Hide password" else "Show password",
-                                    tint = MutedText
-                                )
-                            }
-                        },
-                        visualTransformation = if (isPasswordVisible) VisualTransformation.None else PasswordVisualTransformation(),
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth()
-                    )
-
-                    if (loginError != null) {
-                        Text(
-                            text = loginError!!,
-                            color = DangerRed,
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.SemiBold
-                        )
+                    if (hasLocalMpin) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            FilterChip(
+                                selected = useMpinGate,
+                                onClick = {
+                                    useMpinGate = true
+                                    loginError = null
+                                },
+                                label = { Text("Quick MPIN", fontSize = 12.sp) }
+                            )
+                            FilterChip(
+                                selected = !useMpinGate,
+                                onClick = {
+                                    useMpinGate = false
+                                    loginError = null
+                                },
+                                label = { Text("Email & Password", fontSize = 12.sp) }
+                            )
+                        }
                     }
 
-                    Button(
-                        onClick = {
-                            val email = loginEmail.trim().lowercase()
-                            val pwd = loginPassword.trim()
-
-                            if (email.isEmpty() || pwd.isEmpty()) {
-                                loginError = "Please enter both email and password"
-                                return@Button
-                            }
-
-                            isAuthenticating = true
-                            loginError = null
-
-                            coroutineScope.launch {
-                                try {
-                                    val safeUrl = if (serverUrl.trim().startsWith("https://")) serverUrl.trim() else "https://kidsafe.railplus.in"
-                                    val api = ApiClient.create(safeUrl)
-                                    val resp = api.loginWithPassword(PasswordLoginRequest(email, pwd))
-
-                                    if (resp.isSuccessful && resp.body()?.ok == true) {
-                                        // Cache hash, email, and session token in Keystore-backed SecurePrefs
-                                        val hash = sha256(pwd)
-                                        prefs.edit().putString("parent_email", email).apply()
-                                        SecurePrefs.putSecret(context, "guardian_pwd_hash", hash)
-                                        val tok = resp.body()?.token?.trim().orEmpty()
-                                        if (tok.isNotBlank()) {
-                                            SecurePrefs.putSecret(context, "parent_session_token", tok)
-                                        }
-                                        isGuardianUnlocked = true
-                                    } else {
-                                        loginError = resp.body()?.error ?: "Invalid email or password"
-                                    }
-                                } catch (e: Exception) {
-                                    // Offline fallback check:
-                                    val hash = sha256(pwd)
-                                    val cachedHash = SecurePrefs.getSecret(context, "guardian_pwd_hash")
-                                    val cachedEmail = prefs.getString("parent_email", "") ?: ""
-
-                                    if (cachedHash.isNotEmpty() && hash == cachedHash &&
-                                        (cachedEmail.isEmpty() || cachedEmail.equals(email, ignoreCase = true))
-                                    ) {
-                                        isGuardianUnlocked = true
-                                    } else {
-                                        loginError = "Connection error: ${e.message ?: "Unable to verify"}. If offline, ensure password was verified online previously."
-                                    }
-                                } finally {
-                                    isAuthenticating = false
+                    if (useMpinGate && hasLocalMpin) {
+                        OutlinedTextField(
+                            value = mpinInput,
+                            onValueChange = { raw ->
+                                mpinInput = raw.filter { it.isDigit() }.take(6)
+                                if (loginError != null) loginError = null
+                            },
+                            label = { Text("4–6 Digit Parent MPIN") },
+                            leadingIcon = {
+                                Icon(Icons.Default.VpnKey, contentDescription = null, tint = IndigoPrimary)
+                            },
+                            trailingIcon = {
+                                IconButton(onClick = { isPasswordVisible = !isPasswordVisible }) {
+                                    Icon(
+                                        imageVector = if (isPasswordVisible) Icons.Default.VisibilityOff else Icons.Default.Visibility,
+                                        contentDescription = null,
+                                        tint = MutedText
+                                    )
                                 }
-                            }
-                        },
-                        enabled = !isAuthenticating,
-                        shape = RoundedCornerShape(12.dp),
-                        colors = ButtonDefaults.buttonColors(containerColor = IndigoPrimary),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(48.dp)
-                    ) {
-                        if (isAuthenticating) {
-                            CircularProgressIndicator(
-                                color = Color.White,
-                                modifier = Modifier.size(20.dp),
-                                strokeWidth = 2.dp
+                            },
+                            visualTransformation = if (isPasswordVisible) VisualTransformation.None else PasswordVisualTransformation(),
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+
+                        if (loginError != null) {
+                            Text(
+                                text = loginError!!,
+                                color = DangerRed,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold
                             )
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Text("Verifying Guardian...")
-                        } else {
-                            Text("Unlock Device Setup", fontWeight = FontWeight.Bold)
+                        }
+
+                        Button(
+                            onClick = {
+                                val cleanPin = mpinInput.trim()
+                                if (!Regex("^\\d{4,6}$").matches(cleanPin)) {
+                                    loginError = "Enter your 4–6 digit numeric MPIN"
+                                    return@Button
+                                }
+                                if (MonitorManager.verifyLocalMpin(context, cleanPin)) {
+                                    isGuardianUnlocked = true
+                                } else {
+                                    loginError = "Incorrect Parent MPIN"
+                                }
+                            },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(48.dp),
+                            shape = RoundedCornerShape(12.dp),
+                            colors = ButtonDefaults.buttonColors(containerColor = IndigoPrimary)
+                        ) {
+                            Text("Unlock with MPIN", fontWeight = FontWeight.Bold)
+                        }
+                    } else {
+                        OutlinedTextField(
+                            value = loginEmail,
+                            onValueChange = { loginEmail = it },
+                            label = { Text("Parent Email") },
+                            placeholder = { Text("parent@example.com") },
+                            leadingIcon = {
+                                Icon(Icons.Default.Email, contentDescription = null, tint = IndigoPrimary)
+                            },
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email),
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+
+                        OutlinedTextField(
+                            value = loginPassword,
+                            onValueChange = {
+                                loginPassword = it
+                                if (loginError != null) loginError = null
+                            },
+                            label = { Text("Parent Password") },
+                            leadingIcon = {
+                                Icon(Icons.Default.VpnKey, contentDescription = null, tint = IndigoPrimary)
+                            },
+                            trailingIcon = {
+                                IconButton(onClick = { isPasswordVisible = !isPasswordVisible }) {
+                                    Icon(
+                                        imageVector = if (isPasswordVisible) Icons.Default.VisibilityOff else Icons.Default.Visibility,
+                                        contentDescription = if (isPasswordVisible) "Hide password" else "Show password",
+                                        tint = MutedText
+                                    )
+                                }
+                            },
+                            visualTransformation = if (isPasswordVisible) VisualTransformation.None else PasswordVisualTransformation(),
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+
+                        if (loginError != null) {
+                            Text(
+                                text = loginError!!,
+                                color = DangerRed,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
+
+                        Button(
+                            onClick = {
+                                val email = loginEmail.trim().lowercase()
+                                val pwd = loginPassword.trim()
+
+                                if (email.isEmpty() || pwd.isEmpty()) {
+                                    loginError = "Please enter both email and password"
+                                    return@Button
+                                }
+
+                                isAuthenticating = true
+                                loginError = null
+
+                                coroutineScope.launch {
+                                    try {
+                                        val safeUrl = if (serverUrl.trim().startsWith("https://")) serverUrl.trim() else "https://kidsafe.railplus.in"
+                                        val api = ApiClient.create(safeUrl)
+                                        val resp = api.loginWithPassword(PasswordLoginRequest(email, pwd))
+
+                                        if (resp.isSuccessful && resp.body()?.ok == true) {
+                                            // Cache hash, email, and session token in Keystore-backed SecurePrefs
+                                            val hash = sha256(pwd)
+                                            prefs.edit().putString("parent_email", email).apply()
+                                            SecurePrefs.putSecret(context, "guardian_pwd_hash", hash)
+                                            val tok = resp.body()?.token?.trim().orEmpty()
+                                            if (tok.isNotBlank()) {
+                                                SecurePrefs.putSecret(context, "parent_session_token", tok)
+                                            }
+                                            isGuardianUnlocked = true
+                                        } else {
+                                            loginError = resp.body()?.error ?: "Invalid email or password"
+                                        }
+                                    } catch (e: Exception) {
+                                        // Offline fallback check:
+                                        val hash = sha256(pwd)
+                                        val cachedHash = SecurePrefs.getSecret(context, "guardian_pwd_hash")
+                                        val cachedEmail = prefs.getString("parent_email", "") ?: ""
+
+                                        if (cachedHash.isNotEmpty() && hash == cachedHash &&
+                                            (cachedEmail.isEmpty() || cachedEmail.equals(email, ignoreCase = true))
+                                        ) {
+                                            isGuardianUnlocked = true
+                                        } else {
+                                            loginError = "Connection error: ${e.message ?: "Unable to verify"}. If offline, ensure password was verified online previously."
+                                        }
+                                    } finally {
+                                        isAuthenticating = false
+                                    }
+                                }
+                            },
+                            enabled = !isAuthenticating,
+                            shape = RoundedCornerShape(12.dp),
+                            colors = ButtonDefaults.buttonColors(containerColor = IndigoPrimary),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(48.dp)
+                        ) {
+                            if (isAuthenticating) {
+                                CircularProgressIndicator(
+                                    color = Color.White,
+                                    modifier = Modifier.size(20.dp),
+                                    strokeWidth = 2.dp
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text("Verifying Guardian...")
+                            } else {
+                                Text("Unlock Device Setup", fontWeight = FontWeight.Bold)
+                            }
                         }
                     }
                 }
@@ -546,6 +639,38 @@ fun ChildConsentScreen(
             )
         }
 
+        if (showDeviceAdminDisclosureDialog) {
+            AlertDialog(
+                onDismissRequest = { showDeviceAdminDisclosureDialog = false },
+                title = { Text("Anti-Uninstall Guard (Child Phone Only)", fontWeight = FontWeight.Bold, fontSize = 17.sp) },
+                text = {
+                    Text(
+                        text = "Activating KidSafe Uninstall Guard (Device Admin) prevents the child from uninstalling KidSafe directly without Parent MPIN or Password.\n\nImportant: Enable this ONLY on a dedicated child phone. Banking/UPI apps (such as Paytm Protect) on personal phones may show security alerts if Device Admin is active on a sideloaded app.",
+                        fontSize = 13.sp,
+                        lineHeight = 19.sp
+                    )
+                },
+                confirmButton = {
+                    Button(
+                        onClick = {
+                            showDeviceAdminDisclosureDialog = false
+                            MonitorManager.setLocalPreventUninstall(context, true)
+                            isTamperGuardEnabled = true
+                            MonitorManager.openDeviceAdminActivation(context)
+                        },
+                        colors = ButtonDefaults.buttonColors(containerColor = IndigoPrimary)
+                    ) {
+                        Text("Enable on Child Phone")
+                    }
+                },
+                dismissButton = {
+                    OutlinedButton(onClick = { showDeviceAdminDisclosureDialog = false }) {
+                        Text("Cancel")
+                    }
+                }
+            )
+        }
+
         if (showAccessibilityDisclosureDialog) {
             AlertDialog(
                 onDismissRequest = { showAccessibilityDisclosureDialog = false },
@@ -634,20 +759,24 @@ fun ChildConsentScreen(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
-                        Text(text = "2. App Blocking Service (Optional)", fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+                        Text(text = "2. App Blocking Service (Child Phone Only)", fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
                         Text(
-                            text = if (hasAccessibilityAccess) "Status: Enabled" else "Optional: enforces parent-blocked apps",
+                            text = if (hasAccessibilityAccess) "Status: Enabled (Turn OFF if Paytm/UPI alerts)" else "Optional: keeps Paytm/UPI safe when OFF",
                             fontSize = 12.sp,
                             color = if (hasAccessibilityAccess) SuccessGreen else MutedText
                         )
                     }
-                    if (!hasAccessibilityAccess) {
-                        OutlinedButton(
-                            onClick = { showAccessibilityDisclosureDialog = true },
-                            shape = RoundedCornerShape(10.dp)
-                        ) {
-                            Text("Enable", fontSize = 12.sp)
-                        }
+                    OutlinedButton(
+                        onClick = {
+                            if (hasAccessibilityAccess) {
+                                MonitorManager.openAccessibilitySettings(context)
+                            } else {
+                                showAccessibilityDisclosureDialog = true
+                            }
+                        },
+                        shape = RoundedCornerShape(10.dp)
+                    ) {
+                        Text(if (hasAccessibilityAccess) "Manage" else "Enable", fontSize = 12.sp)
                     }
                 }
 
@@ -659,20 +788,18 @@ fun ChildConsentScreen(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
-                        Text(text = "3. Display Over Other Apps (App Lock)", fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+                        Text(text = "3. Lock Screen Pop-up Overlay (Child Phone Only)", fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
                         Text(
-                            text = if (hasOverlayAccess) "Status: Granted" else "Recommended so Lock Screen appears over blocked apps",
+                            text = if (hasOverlayAccess) "Status: Granted (Turn OFF if UPI alerts)" else "Optional: only needed for App Lock popup",
                             fontSize = 12.sp,
                             color = if (hasOverlayAccess) SuccessGreen else MutedText
                         )
                     }
-                    if (!hasOverlayAccess) {
-                        OutlinedButton(
-                            onClick = { MonitorManager.openOverlaySettings(context) },
-                            shape = RoundedCornerShape(10.dp)
-                        ) {
-                            Text("Allow", fontSize = 12.sp)
-                        }
+                    OutlinedButton(
+                        onClick = { MonitorManager.openOverlaySettings(context) },
+                        shape = RoundedCornerShape(10.dp)
+                    ) {
+                        Text(if (hasOverlayAccess) "Manage" else "Allow", fontSize = 12.sp)
                     }
                 }
 
@@ -708,6 +835,64 @@ fun ChildConsentScreen(
                                 Text("Autostart", fontSize = 12.sp)
                             }
                         }
+                    }
+                }
+
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(text = "5. Anti-Uninstall Lock (Dedicated Child Phone Only)", fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+                            Text(
+                                text = when {
+                                    hasDeviceAdmin -> "Device Admin: Active • Requires MPIN/Password to remove"
+                                    isTamperGuardEnabled -> "Tamper Guard: ON • Activate Device Admin for OS block"
+                                    else -> "Optional: Keep OFF on personal Paytm/UPI phones"
+                                },
+                                fontSize = 12.sp,
+                                color = if (hasDeviceAdmin || isTamperGuardEnabled) SuccessGreen else MutedText
+                            )
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                if (hasDeviceAdmin) {
+                                    prefs.edit().putLong("temp_unlock_tamper", System.currentTimeMillis() + 120_000L).apply()
+                                    MonitorManager.openAppInfoSettings(context)
+                                } else {
+                                    showDeviceAdminDisclosureDialog = true
+                                }
+                            },
+                            shape = RoundedCornerShape(10.dp)
+                        ) {
+                            Text(if (hasDeviceAdmin) "Manage" else "Activate", fontSize = 12.sp)
+                        }
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "Block Uninstall / Admin removal via Accessibility Guard",
+                            fontSize = 12.sp,
+                            color = MutedText,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Switch(
+                            checked = isTamperGuardEnabled,
+                            onCheckedChange = { enabled ->
+                                MonitorManager.setLocalPreventUninstall(context, enabled)
+                                isTamperGuardEnabled = enabled
+                                if (!enabled) {
+                                    prefs.edit().putLong("temp_unlock_tamper", System.currentTimeMillis() + 120_000L).apply()
+                                }
+                            }
+                        )
                     }
                 }
             }

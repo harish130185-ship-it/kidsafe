@@ -1,6 +1,7 @@
 package com.kidsafe.monitor
 
 import android.content.Context
+import android.content.Intent
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -56,6 +57,14 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        if (intent.getBooleanExtra("extra_open_unlock_mode", false)) {
+            recreate()
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
@@ -80,7 +89,13 @@ class MainActivity : ComponentActivity() {
                 val coroutineScope = rememberCoroutineScope()
                 val navController = rememberNavController()
 
-                var isParentModeUnlocked by remember { mutableStateOf(false) }
+                val openUnlockModeNow = remember {
+                    intent?.getBooleanExtra("extra_open_unlock_mode", false) == true &&
+                        System.currentTimeMillis() < prefs.getLong("temp_mpin_unlock_mode_until", 0L)
+                }
+                var isParentModeUnlocked by remember {
+                    mutableStateOf(openUnlockModeNow && SecurePrefs.getSecret(context, "parent_session_token").trim().isNotBlank())
+                }
                 var parentSessionToken by remember {
                     mutableStateOf(SecurePrefs.getSecret(context, "parent_session_token").trim())
                 }
@@ -96,12 +111,17 @@ class MainActivity : ComponentActivity() {
                     val isChildActive = savedMode == "child" ||
                         (savedMode.isBlank() && (MonitorManager.isDeviceConnected(context) || MonitorManager.isConsentGranted(context)))
                     when {
+                        openUnlockModeNow && savedToken.isNotBlank() -> Screen.ParentConsole.route
+                        openUnlockModeNow -> Screen.ChildSetup.route
                         isChildActive -> Screen.ParentHome.route
                         savedMode == "parent" && rememberMe && savedToken.isNotBlank() -> Screen.ParentConsole.route
                         else -> Screen.ModeSelection.route
                     }
                 }
 
+                val hasLocalMpin = remember(showParentLoginDialog) { MonitorManager.hasLocalMpin(context) }
+                var useMpinForParentDialog by remember(showParentLoginDialog) { mutableStateOf(MonitorManager.hasLocalMpin(context)) }
+                var parentMpinInput by remember { mutableStateOf("") }
                 var loginEmail by remember {
                     mutableStateOf(prefs.getString("parent_email", "") ?: "")
                 }
@@ -130,6 +150,7 @@ class MainActivity : ComponentActivity() {
                             if (!isAuthenticating) {
                                 showParentLoginDialog = false
                                 loginPassword = ""
+                                parentMpinInput = ""
                                 loginError = null
                             }
                         },
@@ -151,49 +172,103 @@ class MainActivity : ComponentActivity() {
                         },
                         text = {
                             Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                                Text(
-                                    text = "Enter your parent email and password to open the full web activity dashboard right inside the app.",
-                                    fontSize = 13.sp,
-                                    color = MutedText,
-                                    lineHeight = 18.sp
-                                )
+                                if (hasLocalMpin) {
+                                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        FilterChip(
+                                            selected = useMpinForParentDialog,
+                                            onClick = {
+                                                useMpinForParentDialog = true
+                                                loginError = null
+                                            },
+                                            label = { Text("Quick MPIN", fontSize = 12.sp) }
+                                        )
+                                        FilterChip(
+                                            selected = !useMpinForParentDialog,
+                                            onClick = {
+                                                useMpinForParentDialog = false
+                                                loginError = null
+                                            },
+                                            label = { Text("Email & Password", fontSize = 12.sp) }
+                                        )
+                                    }
+                                }
 
-                                OutlinedTextField(
-                                    value = loginEmail,
-                                    onValueChange = { loginEmail = it },
-                                    label = { Text("Parent Email") },
-                                    leadingIcon = {
-                                        Icon(Icons.Default.Email, contentDescription = null, tint = IndigoPrimary)
-                                    },
-                                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email),
-                                    singleLine = true,
-                                    modifier = Modifier.fillMaxWidth()
-                                )
+                                if (useMpinForParentDialog && hasLocalMpin) {
+                                    Text(
+                                        text = "Enter your 4–6 digit Parent MPIN to open Parent Unlock Mode.",
+                                        fontSize = 13.sp,
+                                        color = MutedText,
+                                        lineHeight = 18.sp
+                                    )
+                                    OutlinedTextField(
+                                        value = parentMpinInput,
+                                        onValueChange = { raw ->
+                                            parentMpinInput = raw.filter { it.isDigit() }.take(6)
+                                            loginError = null
+                                        },
+                                        label = { Text("4–6 Digit Parent MPIN") },
+                                        leadingIcon = {
+                                            Icon(Icons.Default.VpnKey, contentDescription = null, tint = IndigoPrimary)
+                                        },
+                                        trailingIcon = {
+                                            IconButton(onClick = { isPasswordVisible = !isPasswordVisible }) {
+                                                Icon(
+                                                    imageVector = if (isPasswordVisible) Icons.Default.VisibilityOff else Icons.Default.Visibility,
+                                                    contentDescription = null,
+                                                    tint = MutedText
+                                                )
+                                            }
+                                        },
+                                        visualTransformation = if (isPasswordVisible) VisualTransformation.None else PasswordVisualTransformation(),
+                                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
+                                        singleLine = true,
+                                        modifier = Modifier.fillMaxWidth()
+                                    )
+                                } else {
+                                    Text(
+                                        text = "Enter your parent email and password to open the Parent Control Console right inside the app.",
+                                        fontSize = 13.sp,
+                                        color = MutedText,
+                                        lineHeight = 18.sp
+                                    )
 
-                                OutlinedTextField(
-                                    value = loginPassword,
-                                    onValueChange = {
-                                        loginPassword = it
-                                        loginError = null
-                                    },
-                                    label = { Text("Parent Password") },
-                                    leadingIcon = {
-                                        Icon(Icons.Default.VpnKey, contentDescription = null, tint = IndigoPrimary)
-                                    },
-                                    trailingIcon = {
-                                        IconButton(onClick = { isPasswordVisible = !isPasswordVisible }) {
-                                            Icon(
-                                                imageVector = if (isPasswordVisible) Icons.Default.VisibilityOff else Icons.Default.Visibility,
-                                                contentDescription = if (isPasswordVisible) "Hide password" else "Show password",
-                                                tint = MutedText
-                                            )
-                                        }
-                                    },
-                                    visualTransformation = if (isPasswordVisible) VisualTransformation.None else PasswordVisualTransformation(),
-                                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
-                                    singleLine = true,
-                                    modifier = Modifier.fillMaxWidth()
-                                )
+                                    OutlinedTextField(
+                                        value = loginEmail,
+                                        onValueChange = { loginEmail = it },
+                                        label = { Text("Parent Email") },
+                                        leadingIcon = {
+                                            Icon(Icons.Default.Email, contentDescription = null, tint = IndigoPrimary)
+                                        },
+                                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email),
+                                        singleLine = true,
+                                        modifier = Modifier.fillMaxWidth()
+                                    )
+
+                                    OutlinedTextField(
+                                        value = loginPassword,
+                                        onValueChange = {
+                                            loginPassword = it
+                                            loginError = null
+                                        },
+                                        label = { Text("Parent Password") },
+                                        leadingIcon = {
+                                            Icon(Icons.Default.VpnKey, contentDescription = null, tint = IndigoPrimary)
+                                        },
+                                        trailingIcon = {
+                                            IconButton(onClick = { isPasswordVisible = !isPasswordVisible }) {
+                                                Icon(
+                                                    imageVector = if (isPasswordVisible) Icons.Default.VisibilityOff else Icons.Default.Visibility,
+                                                    contentDescription = if (isPasswordVisible) "Hide password" else "Show password",
+                                                    tint = MutedText
+                                                )
+                                            }
+                                        },
+                                        visualTransformation = if (isPasswordVisible) VisualTransformation.None else PasswordVisualTransformation(),
+                                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                                        singleLine = true,
+                                        modifier = Modifier.fillMaxWidth()
+                                    )
+                                }
 
                                 if (loginError != null) {
                                     Text(
@@ -208,6 +283,30 @@ class MainActivity : ComponentActivity() {
                         confirmButton = {
                             Button(
                                 onClick = {
+                                    if (useMpinForParentDialog && hasLocalMpin) {
+                                        val cleanPin = parentMpinInput.trim()
+                                        if (!Regex("^\\d{4,6}$").matches(cleanPin)) {
+                                            loginError = "Enter your 4–6 digit numeric MPIN"
+                                            return@Button
+                                        }
+                                        if (!MonitorManager.verifyLocalMpin(context, cleanPin)) {
+                                            loginError = "Incorrect Parent MPIN"
+                                            return@Button
+                                        }
+                                        val savedToken = SecurePrefs.getSecret(context, "parent_session_token").trim()
+                                        prefs.edit().putLong("temp_mpin_unlock_mode_until", System.currentTimeMillis() + 5 * 60_000L).apply()
+                                        showParentLoginDialog = false
+                                        parentMpinInput = ""
+                                        if (savedToken.isNotBlank()) {
+                                            parentSessionToken = savedToken
+                                            isParentModeUnlocked = true
+                                            navController.navigate(Screen.ParentConsole.route)
+                                        } else {
+                                            navController.navigate(Screen.ChildSetup.route)
+                                        }
+                                        return@Button
+                                    }
+
                                     val email = loginEmail.trim().lowercase()
                                     val pwd = loginPassword.trim()
                                     if (email.isEmpty() || pwd.isEmpty()) {
@@ -232,7 +331,10 @@ class MainActivity : ComponentActivity() {
                                                 }
                                                 val md = MessageDigest.getInstance("SHA-256")
                                                 val hash = md.digest(pwd.toByteArray(Charsets.UTF_8)).joinToString("") { "%02x".format(it) }
-                                                prefs.edit().putString("parent_email", email).apply()
+                                                prefs.edit()
+                                                    .putString("parent_email", email)
+                                                    .putBoolean("parent_mpin_enabled", resp.body()?.parent?.mpinEnabled == true)
+                                                    .apply()
                                                 SecurePrefs.putSecret(context, "guardian_pwd_hash", hash)
                                                 SecurePrefs.putSecret(context, "parent_session_token", token)
 
@@ -240,7 +342,7 @@ class MainActivity : ComponentActivity() {
                                                 isParentModeUnlocked = true
                                                 showParentLoginDialog = false
                                                 loginPassword = ""
-                                                navController.navigate(Screen.ParentPortal.route)
+                                                navController.navigate(Screen.ParentConsole.route)
                                             } else {
                                                 loginError = resp.body()?.error ?: "Invalid email or password"
                                             }
@@ -260,7 +362,7 @@ class MainActivity : ComponentActivity() {
                                                 isParentModeUnlocked = true
                                                 showParentLoginDialog = false
                                                 loginPassword = ""
-                                                navController.navigate(Screen.ParentPortal.route)
+                                                navController.navigate(Screen.ParentConsole.route)
                                             } else {
                                                 loginError = "Verification failed: ${e.message ?: "Unable to connect"}"
                                             }
@@ -282,7 +384,7 @@ class MainActivity : ComponentActivity() {
                                     Spacer(modifier = Modifier.width(6.dp))
                                     Text("Verifying...")
                                 } else {
-                                    Text("Unlock Parent Mode", fontWeight = FontWeight.Bold)
+                                    Text(if (useMpinForParentDialog && hasLocalMpin) "Unlock Mode" else "Unlock Parent Mode", fontWeight = FontWeight.Bold)
                                 }
                             }
                         },
@@ -291,6 +393,7 @@ class MainActivity : ComponentActivity() {
                                 onClick = {
                                     showParentLoginDialog = false
                                     loginPassword = ""
+                                    parentMpinInput = ""
                                     loginError = null
                                 },
                                 enabled = !isAuthenticating,

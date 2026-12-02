@@ -105,11 +105,13 @@ fun ParentDashboardScreen(
                 ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
         )
     }
-    val hasCoreSetup = hasUsageAccess && hasAccessibilityAccess && hasNotificationPermission && isMonitoringActive
+    var blockerSkipped by remember { mutableStateOf(prefs.getBoolean("optional_blocker_skipped", false)) }
+    val hasCoreSafeSetup = hasUsageAccess && hasNotificationPermission && isMonitoringActive
+    val hasFullBlockerSetup = hasCoreSafeSetup && hasAccessibilityAccess && hasOverlayAccess
     var showQuickSetupSheet by remember {
         mutableStateOf(
-            !hasCoreSetup || !isPaired ||
-                ((!hasOverlayAccess || !hasBatteryUnrestricted) && !prefs.getBoolean("optional_setup_skipped", false))
+            !hasCoreSafeSetup || !isPaired ||
+                (!blockerSkipped && (!hasAccessibilityAccess || !hasOverlayAccess || !hasBatteryUnrestricted) && !prefs.getBoolean("optional_setup_skipped", false))
         )
     }
     var batteryLevel by remember { mutableStateOf(85) }
@@ -214,7 +216,9 @@ fun ParentDashboardScreen(
                     MonitorManager.setConsentGranted(context, true)
                 }
                 isMonitoringActive = MonitorManager.isConsentGranted(context)
-                if (hasUsageAccess && hasAccessibilityAccess && hasOverlayAccess && hasBatteryUnrestricted && hasNotificationPermission && isMonitoringActive && isPaired) {
+                blockerSkipped = prefs.getBoolean("optional_blocker_skipped", false)
+                val readyInSafeMode = blockerSkipped && hasUsageAccess && hasNotificationPermission && isMonitoringActive && isPaired
+                if (readyInSafeMode || (hasUsageAccess && hasAccessibilityAccess && hasOverlayAccess && hasBatteryUnrestricted && hasNotificationPermission && isMonitoringActive && isPaired)) {
                     showQuickSetupSheet = false
                 }
                 coroutineScope.launch {
@@ -234,7 +238,8 @@ fun ParentDashboardScreen(
 
     val totalMins = (screenTimeMs / 60000L).toInt()
     val screenTimeText = if (totalMins >= 60) "${totalMins / 60}h ${totalMins % 60}m" else "${totalMins}m"
-    val missingAnyPermission = !hasUsageAccess || !hasAccessibilityAccess || !hasOverlayAccess || !hasBatteryUnrestricted || !hasNotificationPermission || !isMonitoringActive || !isPaired
+    val missingBlockerSteps = !blockerSkipped && (!hasAccessibilityAccess || !hasOverlayAccess)
+    val missingAnyPermission = !hasUsageAccess || !hasNotificationPermission || !isMonitoringActive || !isPaired || missingBlockerSteps || (!blockerSkipped && !hasBatteryUnrestricted)
     val completedSetupCount = listOf(
         hasNotificationPermission,
         hasUsageAccess,
@@ -258,8 +263,8 @@ fun ParentDashboardScreen(
                 notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
             }
             !hasUsageAccess -> MonitorManager.openUsageAccessSettings(context)
-            !hasAccessibilityAccess -> MonitorManager.openAccessibilitySettings(context)
-            !hasOverlayAccess -> MonitorManager.openOverlaySettings(context)
+            !blockerSkipped && !hasAccessibilityAccess -> MonitorManager.openAccessibilitySettings(context)
+            !blockerSkipped && !hasOverlayAccess -> MonitorManager.openOverlaySettings(context)
             !hasBatteryUnrestricted && !awaitingBatteryReturn -> {
                 awaitingBatteryReturn = true
                 MonitorManager.openBatteryUnrestrictedSettings(context)
@@ -271,7 +276,7 @@ fun ParentDashboardScreen(
                     MonitorManager.setConsentGranted(context, true)
                     isMonitoringActive = true
                 }
-                if (hasUsageAccess && hasAccessibilityAccess && hasNotificationPermission && isPaired) {
+                if (hasUsageAccess && hasNotificationPermission && isPaired && (blockerSkipped || hasAccessibilityAccess)) {
                     showQuickSetupSheet = false
                 }
             }
@@ -288,8 +293,8 @@ fun ParentDashboardScreen(
     val nextStepLabel = when {
         !hasNotificationPermission -> "1. Allow Notifications (1-Tap) →"
         !hasUsageAccess -> "2. Enable Usage Access →"
-        !hasAccessibilityAccess -> "3. Enable App Lock →"
-        !hasOverlayAccess -> "4. Allow Lock Pop-up →"
+        !blockerSkipped && !hasAccessibilityAccess -> "3. Enable App Lock (Optional) →"
+        !blockerSkipped && !hasOverlayAccess -> "4. Allow Lock Pop-up (Optional) →"
         !hasBatteryUnrestricted && awaitingBatteryReturn -> "Done — I Enabled Battery Unrestricted ✓"
         !hasBatteryUnrestricted -> "5. Set Battery Unrestricted →"
         else -> "Finish & Activate Protection ✓"
@@ -298,7 +303,7 @@ fun ParentDashboardScreen(
     if (showQuickSetupSheet && missingAnyPermission) {
         Dialog(
             onDismissRequest = {
-                if (hasUsageAccess && hasAccessibilityAccess && hasNotificationPermission) {
+                if (hasUsageAccess && hasNotificationPermission) {
                     prefs.edit().putBoolean("optional_setup_skipped", true).apply()
                 }
                 showQuickSetupSheet = false
@@ -481,11 +486,25 @@ fun ParentDashboardScreen(
                             }
                         )
 
+                        Surface(
+                            color = WarningAmber.copy(alpha = 0.12f),
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(
+                                text = "Paytm / UPI Tip: Steps 3 & 4 (App Blocker) are ONLY needed on a dedicated Child phone. Banking/UPI apps flag sideloaded Accessibility/Overlay services — keep 3 & 4 OFF for Screen Time Only (Safe Mode).",
+                                fontSize = 11.sp,
+                                lineHeight = 15.sp,
+                                color = MaterialTheme.colorScheme.onSurface,
+                                modifier = Modifier.padding(10.dp)
+                            )
+                        }
+
                         PermissionSetupRow(
-                            title = "3. App Lock (Accessibility)",
-                            subtitle = "Only checks active app name to block locked apps",
+                            title = "3. App Lock (Accessibility • Optional)",
+                            subtitle = "Child phone only: enforces App Lock & Time Lock",
                             isGranted = hasAccessibilityAccess,
-                            isHighlighted = hasNotificationPermission && hasUsageAccess && !hasAccessibilityAccess,
+                            isHighlighted = !blockerSkipped && hasNotificationPermission && hasUsageAccess && !hasAccessibilityAccess,
                             buttonText = "Enable",
                             extraLinkText = if (!hasAccessibilityAccess) "Grayed out? Open App Info (Allow Restricted)" else null,
                             onExtraLink = { MonitorManager.openAppInfoSettings(context) },
@@ -496,10 +515,10 @@ fun ParentDashboardScreen(
                         )
 
                         PermissionSetupRow(
-                            title = "4. Lock Screen Pop-up (Overlay)",
-                            subtitle = "Shows lock screen smoothly over blocked apps",
+                            title = "4. Lock Screen Pop-up (Overlay • Optional)",
+                            subtitle = "Child phone only: shows lock popup over locked apps",
                             isGranted = hasOverlayAccess,
-                            isHighlighted = hasNotificationPermission && hasUsageAccess && hasAccessibilityAccess && !hasOverlayAccess,
+                            isHighlighted = !blockerSkipped && hasNotificationPermission && hasUsageAccess && hasAccessibilityAccess && !hasOverlayAccess,
                             buttonText = "Allow",
                             onAction = {
                                 markSetupConsentIfReady()
@@ -549,9 +568,24 @@ fun ParentDashboardScreen(
                         Text(nextStepLabel, fontWeight = FontWeight.Bold, fontSize = 14.sp)
                     }
 
+                    OutlinedButton(
+                        onClick = {
+                            blockerSkipped = true
+                            prefs.edit().putBoolean("optional_blocker_skipped", true).apply()
+                            markSetupConsentIfReady()
+                            if (hasUsageAccess && hasNotificationPermission) {
+                                showQuickSetupSheet = false
+                            }
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(12.dp)
+                    ) {
+                        Text("Screen Time Only (Paytm / UPI Safe Mode)", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                    }
+
                     TextButton(
                         onClick = {
-                            if (hasUsageAccess && hasAccessibilityAccess && hasNotificationPermission) {
+                            if (hasUsageAccess && hasNotificationPermission) {
                                 prefs.edit().putBoolean("optional_setup_skipped", true).apply()
                             }
                             showQuickSetupSheet = false

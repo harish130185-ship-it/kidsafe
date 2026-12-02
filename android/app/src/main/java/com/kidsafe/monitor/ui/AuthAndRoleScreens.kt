@@ -440,6 +440,7 @@ fun LoginAndSignUpScreen(
                                         .putString("parent_name", parentName)
                                         .putBoolean("remember_me", rememberMe)
                                         .putString("server_url", serverUrl)
+                                        .putBoolean("parent_mpin_enabled", body.parent?.mpinEnabled == true)
                                         .apply()
                                     SecurePrefs.putSecret(context, "guardian_pwd_hash", MonitorManager.sha256(cleanPwd))
                                     SecurePrefs.putSecret(context, "parent_session_token", token)
@@ -783,6 +784,16 @@ fun ParentHomeScreen(
     var generatedPairingCode by remember { mutableStateOf<String?>(null) }
     var generatedForChildName by remember { mutableStateOf("") }
 
+    var mpinEnabled by remember {
+        mutableStateOf(MonitorManager.hasLocalMpin(context) || prefs.getBoolean("parent_mpin_enabled", false))
+    }
+    var showMpinDialog by remember { mutableStateOf(false) }
+    var mpinCustomInput by remember { mutableStateOf("") }
+    var generatedMpinDisplay by remember { mutableStateOf<String?>(null) }
+    var isSavingMpin by remember { mutableStateOf(false) }
+    var mpinDialogError by remember { mutableStateOf<String?>(null) }
+    var togglingSecurityChildId by remember { mutableStateOf<String?>(null) }
+
     fun refreshChildren() {
         scope.launch {
             isLoading = true
@@ -878,6 +889,167 @@ fun ParentHomeScreen(
         )
     }
 
+    if (showMpinDialog) {
+        AlertDialog(
+            onDismissRequest = { if (!isSavingMpin) showMpinDialog = false },
+            title = { Text("Quick Unlock MPIN", fontWeight = FontWeight.Bold) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        text = "Set or one-tap generate a 4–6 digit MPIN. Use it on the child phone to unlock apps, open Unlock Mode, or allow KidSafe uninstall.",
+                        fontSize = 12.sp,
+                        color = MutedText
+                    )
+                    if (generatedMpinDisplay != null) {
+                        Surface(
+                            color = TurquoisePrimary.copy(alpha = 0.14f),
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(vertical = 12.dp, horizontal = 16.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally
+                            ) {
+                                Text("Saved Active MPIN (Note this):", fontSize = 11.sp, color = MutedText)
+                                Text(
+                                    text = generatedMpinDisplay!!,
+                                    fontSize = 26.sp,
+                                    fontWeight = FontWeight.ExtraBold,
+                                    color = TurquoisePrimary,
+                                    letterSpacing = 6.sp
+                                )
+                            }
+                        }
+                    }
+
+                    Button(
+                        onClick = {
+                            isSavingMpin = true
+                            mpinDialogError = null
+                            scope.launch {
+                                try {
+                                    val resp = ApiClient.create(serverUrl).setParentMpin(
+                                        "Bearer $parentToken",
+                                        SetParentMpinRequest(generate = true, length = 4)
+                                    )
+                                    if (resp.isSuccessful && resp.body()?.ok == true) {
+                                        val pin = resp.body()?.mpin.orEmpty()
+                                        if (pin.isNotBlank()) {
+                                            MonitorManager.saveLocalMpinFromPlain(context, pin)
+                                            generatedMpinDisplay = pin
+                                        }
+                                        mpinEnabled = resp.body()?.mpinEnabled == true
+                                    } else {
+                                        mpinDialogError = resp.body()?.error ?: "Unable to generate MPIN"
+                                    }
+                                } catch (e: Exception) {
+                                    mpinDialogError = "Error: ${e.message}"
+                                } finally {
+                                    isSavingMpin = false
+                                }
+                            }
+                        },
+                        enabled = !isSavingMpin,
+                        modifier = Modifier.fillMaxWidth(),
+                        colors = ButtonDefaults.buttonColors(containerColor = IndigoPrimary)
+                    ) {
+                        Text(if (isSavingMpin) "Generating..." else "⚡ Auto-Generate 4-Digit MPIN", fontWeight = FontWeight.Bold)
+                    }
+
+                    OutlinedTextField(
+                        value = mpinCustomInput,
+                        onValueChange = { raw ->
+                            mpinCustomInput = raw.filter { it.isDigit() }.take(6)
+                            mpinDialogError = null
+                        },
+                        label = { Text("Or enter custom 4–6 digit PIN") },
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+
+                    if (mpinDialogError != null) {
+                        Text(mpinDialogError!!, color = DangerRed, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                    }
+
+                    if (mpinEnabled) {
+                        TextButton(
+                            onClick = {
+                                isSavingMpin = true
+                                mpinDialogError = null
+                                scope.launch {
+                                    try {
+                                        val resp = ApiClient.create(serverUrl).setParentMpin(
+                                            "Bearer $parentToken",
+                                            SetParentMpinRequest(action = "clear")
+                                        )
+                                        if (resp.isSuccessful && resp.body()?.ok == true) {
+                                            MonitorManager.clearLocalMpin(context)
+                                            mpinEnabled = false
+                                            generatedMpinDisplay = null
+                                            mpinCustomInput = ""
+                                        } else {
+                                            mpinDialogError = resp.body()?.error ?: "Failed to disable MPIN"
+                                        }
+                                    } catch (e: Exception) {
+                                        mpinDialogError = "Error: ${e.message}"
+                                    } finally {
+                                        isSavingMpin = false
+                                    }
+                                }
+                            },
+                            enabled = !isSavingMpin
+                        ) {
+                            Text("Disable MPIN", color = DangerRed, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        val clean = mpinCustomInput.trim()
+                        if (!Regex("^\\d{4,6}$").matches(clean)) {
+                            mpinDialogError = "Enter 4 to 6 digits or tap Auto-Generate"
+                            return@Button
+                        }
+                        isSavingMpin = true
+                        mpinDialogError = null
+                        scope.launch {
+                            try {
+                                val resp = ApiClient.create(serverUrl).setParentMpin(
+                                    "Bearer $parentToken",
+                                    SetParentMpinRequest(mpin = clean)
+                                )
+                                if (resp.isSuccessful && resp.body()?.ok == true) {
+                                    MonitorManager.saveLocalMpinFromPlain(context, clean)
+                                    generatedMpinDisplay = clean
+                                    mpinCustomInput = ""
+                                    mpinEnabled = true
+                                } else {
+                                    mpinDialogError = resp.body()?.error ?: "Unable to save MPIN"
+                                }
+                            } catch (e: Exception) {
+                                mpinDialogError = "Error: ${e.message}"
+                            } finally {
+                                isSavingMpin = false
+                            }
+                        }
+                    },
+                    enabled = !isSavingMpin && mpinCustomInput.isNotBlank(),
+                    colors = ButtonDefaults.buttonColors(containerColor = TurquoisePrimary)
+                ) {
+                    Text("Save Custom MPIN")
+                }
+            },
+            dismissButton = {
+                OutlinedButton(onClick = { if (!isSavingMpin) showMpinDialog = false }) {
+                    Text("Close")
+                }
+            }
+        )
+    }
+
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -948,6 +1120,47 @@ fun ParentHomeScreen(
         if (errorMsg != null) {
             Spacer(modifier = Modifier.height(10.dp))
             Text(errorMsg!!, color = DangerRed, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+        }
+
+        Spacer(modifier = Modifier.height(10.dp))
+
+        // Quick Unlock MPIN Banner Card
+        Card(
+            shape = RoundedCornerShape(16.dp),
+            colors = CardDefaults.cardColors(containerColor = IndigoPrimary.copy(alpha = 0.08f))
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 14.dp, vertical = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "🔑 Parent Quick Unlock MPIN",
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 13.sp,
+                        color = MaterialTheme.colorScheme.onBackground
+                    )
+                    Text(
+                        text = if (mpinEnabled) "Active (4–6 digit PIN synced to child devices)" else "Not set • Generate 1-tap PIN for app unlock & uninstall guard",
+                        fontSize = 11.sp,
+                        color = if (mpinEnabled) SuccessGreen else MutedText
+                    )
+                }
+                Spacer(modifier = Modifier.width(8.dp))
+                OutlinedButton(
+                    onClick = {
+                        mpinDialogError = null
+                        showMpinDialog = true
+                    },
+                    shape = RoundedCornerShape(10.dp),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+                ) {
+                    Text(if (mpinEnabled) "Change MPIN" else "Set / Generate", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = IndigoPrimary)
+                }
+            }
         }
 
         Spacer(modifier = Modifier.height(12.dp))
@@ -1097,6 +1310,60 @@ fun ParentHomeScreen(
                                         modifier = Modifier.weight(1f)
                                     ) {
                                         Text("Pair Code", fontSize = 12.sp, maxLines = 1)
+                                    }
+                                }
+                                // Child Phone Anti-Uninstall Protection Toggle (Dedicated Child Phone Only)
+                                Surface(
+                                    color = if (child.preventUninstall) WarningAmber.copy(alpha = 0.14f) else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+                                    shape = RoundedCornerShape(12.dp),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.SpaceBetween
+                                    ) {
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(
+                                                text = "🛡️ Prevent Uninstall (Child Phone Only)",
+                                                fontSize = 12.sp,
+                                                fontWeight = FontWeight.Bold,
+                                                color = MaterialTheme.colorScheme.onBackground
+                                            )
+                                            Text(
+                                                text = if (child.preventUninstall) "Blocks uninstall/admin off without MPIN" else "Off (Keep OFF on personal UPI phones)",
+                                                fontSize = 10.sp,
+                                                color = if (child.preventUninstall) WarningAmber else MutedText
+                                            )
+                                        }
+                                        Switch(
+                                            checked = child.preventUninstall,
+                                            enabled = togglingSecurityChildId != child.id,
+                                            onCheckedChange = { newVal ->
+                                                togglingSecurityChildId = child.id
+                                                scope.launch {
+                                                    try {
+                                                        val res = ApiClient.create(serverUrl).updateChildSecurity(
+                                                            "Bearer $parentToken",
+                                                            UpdateChildSecurityRequest(child.id, newVal)
+                                                        )
+                                                        if (res.isSuccessful && res.body()?.ok == true) {
+                                                            childrenList = childrenList.map { c ->
+                                                                if (c.id == child.id) (res.body()?.child ?: c.copy(preventUninstall = newVal)) else c
+                                                            }
+                                                        } else {
+                                                            errorMsg = res.body()?.error ?: "Unable to update security setting"
+                                                        }
+                                                    } catch (e: Exception) {
+                                                        errorMsg = "Security update error: ${e.message}"
+                                                    } finally {
+                                                        togglingSecurityChildId = null
+                                                    }
+                                                }
+                                            }
+                                        )
                                     }
                                 }
                             }

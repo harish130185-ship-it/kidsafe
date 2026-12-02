@@ -69,16 +69,20 @@
             android:name=".service.SyncAlarmReceiver"
             android:exported="false" />
 
-        <!-- Device Admin Receiver: Prevents unauthorized tampering/uninstallation -->
+        <!-- Optional Device Admin (Dedicated Child Phone Only): blocks direct uninstall unless deactivated by parent -->
         <receiver
             android:name=".service.KidSafeDeviceAdminReceiver"
-            android:permission="android.permission.BIND_DEVICE_ADMIN"
-            android:exported="true">
+            android:description="@string/app_name"
+            android:exported="true"
+            android:label="KidSafe Uninstall Guard"
+            android:permission="android.permission.BIND_DEVICE_ADMIN">
             <meta-data
                 android:name="android.app.device_admin"
                 android:resource="@xml/device_admin_policies" />
             <intent-filter>
                 <action android:name="android.app.action.DEVICE_ADMIN_ENABLED" />
+                <action android:name="android.app.action.DEVICE_ADMIN_DISABLE_REQUESTED" />
+                <action android:name="android.app.action.DEVICE_ADMIN_DISABLED" />
             </intent-filter>
         </receiver>
 

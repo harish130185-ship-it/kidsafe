@@ -63,8 +63,16 @@ function categorize(pkg) {
 
 function sanitizeParent(p) {
   if (!p) return null;
-  const { salt, passwordHash, totpSecret, ...safe } = p;
-  return safe;
+  const { salt, passwordHash, totpSecret, mpinSalt, mpinHash, ...safe } = p;
+  return {
+    ...safe,
+    mpinEnabled: Boolean(mpinHash),
+    mpinUpdatedAt: Number(p.mpinUpdatedAt) || 0
+  };
+}
+
+function hashMpin(mpin, salt) {
+  return crypto.createHash('sha256').update(`${salt}:${String(mpin).trim()}`).digest('hex');
 }
 
 const PROTECTED_ESSENTIAL_PACKAGES = new Set([
@@ -507,11 +515,11 @@ async function requestHandler(req, res) {
     if (req.method === 'GET' && (pathname === '/api/app-version' || pathname === '/api/version')) {
       const versionInfo = {
         ok: true,
-        versionName: process.env.LATEST_APP_VERSION || '1.2.0',
-        versionCode: parseInt(process.env.LATEST_VERSION_CODE || '18', 10),
+        versionName: process.env.LATEST_APP_VERSION || '1.3.0',
+        versionCode: parseInt(process.env.LATEST_VERSION_CODE || '20', 10),
         downloadUrl: '/download/apk',
-        releaseNotes: 'Selective App Lock, Time Lock (Timer & Daily Schedule), and Banking/UPI App Safety Protection',
-        publishedAt: '2026-12-02T11:00:00Z'
+        releaseNotes: 'Parent MPIN Quick Unlock, Child Anti-Uninstall Protection (Device Admin + Tamper Guard), Selective App Lock & Time Lock',
+        publishedAt: '2026-12-02T13:30:00Z'
       };
       return respond(res, 200, versionInfo);
     }
@@ -1407,7 +1415,71 @@ async function attachDeviceToChild({ child, parentId, body }) {
       ]);
       const limits = rawLimits.filter(l => !isProtectedEssentialPackage(l.package));
       const availableApps = parentUser ? buildAvailableAppsForChild(targetChildObj, childReports, limits) : undefined;
-      return respond(res, 200, { ok: true, limits, availableApps, dailyLimitMinutes, serverTime: Date.now() });
+      let mpinPayload = {};
+      if (device && targetChildObj?.parentId) {
+        const ownerParent = await dbStore.findParentById(targetChildObj.parentId);
+        if (ownerParent) {
+          mpinPayload = {
+            mpinEnabled: Boolean(ownerParent.mpinHash),
+            mpinSalt: ownerParent.mpinSalt || '',
+            mpinHash: ownerParent.mpinHash || '',
+            mpinUpdatedAt: Number(ownerParent.mpinUpdatedAt) || 0
+          };
+        }
+      }
+      return respond(res, 200, {
+        ok: true,
+        limits,
+        availableApps,
+        dailyLimitMinutes,
+        preventUninstall: Boolean(targetChildObj?.preventUninstall),
+        ...mpinPayload,
+        serverTime: Date.now()
+      });
+    }
+
+    // Device MPIN verify & unlock endpoint (used from BlockedAppActivity & Tamper Guard on Child phone)
+    if (req.method === 'POST' && pathname === '/api/device/mpin-unlock') {
+      const authHeader = (req.headers.authorization || '').replace(/^Bearer\s+/i, '').trim();
+      const device = authHeader ? await dbStore.findDeviceByToken(authHeader) : null;
+      if (!device || device.isRevoked) {
+        return respond(res, 401, { error: 'Unauthorized or revoked device' });
+      }
+      const child = await dbStore.getChildById(device.childId);
+      if (!child) return respond(res, 404, { error: 'Child profile not found' });
+      const ownerParent = await dbStore.findParentById(child.parentId);
+      if (!ownerParent || !ownerParent.mpinHash || !ownerParent.mpinSalt) {
+        return respond(res, 400, { error: 'Parent MPIN is not set yet' });
+      }
+
+      const body = JSON.parse(await read(req));
+      const cleanPin = String(body.mpin || '').trim();
+      if (!/^\d{4,6}$/.test(cleanPin)) {
+        return respond(res, 400, { error: 'Please enter valid 4 to 6 digit MPIN' });
+      }
+      const candidate = hashMpin(cleanPin, ownerParent.mpinSalt);
+      if (!equal(candidate, ownerParent.mpinHash)) {
+        return respond(res, 401, { error: 'Invalid Parent MPIN' });
+      }
+
+      const mode = String(body.mode || 'temp_15m').trim();
+      const targetPkg = String(body.package || '').trim();
+      let updatedLimits = await dbStore.getLimitsForChild(child.id);
+
+      if (mode === 'permanent' && targetPkg && !isProtectedEssentialPackage(targetPkg)) {
+        const existing = updatedLimits.find(l => l.package === targetPkg);
+        if (existing) {
+          updatedLimits = await dbStore.removeLimit(child.id, targetPkg);
+          broadcastEvent('limits_updated', { childId: child.id, limits: updatedLimits });
+        }
+      }
+
+      return respond(res, 200, {
+        ok: true,
+        mode,
+        limits: updatedLimits,
+        serverTime: Date.now()
+      });
     }
 
     // Device heartbeat / lightweight sync-request poll (called by background service on child phone)
@@ -1442,6 +1514,57 @@ async function attachDeviceToChild({ child, parentId, body }) {
     if (req.method === 'GET' && pathname === '/api/children') {
       const children = await dbStore.getChildrenByParent(parentUser.id);
       return respond(res, 200, { children });
+    }
+
+    // 14b. POST /api/parent/mpin: Set, auto-generate, or clear reusable 4-6 digit Parent MPIN
+    if (req.method === 'POST' && pathname === '/api/parent/mpin') {
+      const body = JSON.parse(await read(req));
+      const now = Date.now();
+      let plainPin = '';
+      if (body.action === 'clear') {
+        await dbStore.setParentMpin(parentUser.id, '', '', 0);
+      } else {
+        if (body.generate) {
+          const digits = Number(body.length) === 6 ? 6 : 4;
+          const min = digits === 6 ? 100000 : 1000;
+          const max = digits === 6 ? 999999 : 9999;
+          plainPin = String(crypto.randomInt(min, max + 1));
+        } else {
+          plainPin = String(body.mpin || '').trim();
+        }
+        if (!/^\d{4,6}$/.test(plainPin)) {
+          return respond(res, 400, { error: 'MPIN must be 4 to 6 numeric digits' });
+        }
+        const mpinSalt = crypto.randomBytes(16).toString('hex');
+        const mpinHash = hashMpin(plainPin, mpinSalt);
+        await dbStore.setParentMpin(parentUser.id, mpinSalt, mpinHash, now);
+      }
+
+      const parentChildren = await dbStore.getChildrenByParent(parentUser.id);
+      for (const c of parentChildren) {
+        await dbStore.requestChildSync(c.id, now);
+      }
+
+      return respond(res, 200, {
+        ok: true,
+        mpin: plainPin || undefined,
+        mpinEnabled: body.action !== 'clear',
+        mpinUpdatedAt: body.action !== 'clear' ? now : 0
+      });
+    }
+
+    // 14c. POST /api/children/security: Toggle Child Uninstall Protection (Device Admin / Tamper Lock)
+    if (req.method === 'POST' && pathname === '/api/children/security') {
+      const body = JSON.parse(await read(req));
+      const childId = String(body.childId || '').trim();
+      if (!childId) return respond(res, 400, { error: 'childId is required' });
+      const existing = await dbStore.getChildById(childId);
+      if (!existing || existing.parentId !== parentUser.id) {
+        return respond(res, 403, { error: 'Access denied for this child profile' });
+      }
+      const updated = await dbStore.setChildPreventUninstall(childId, Boolean(body.preventUninstall));
+      await dbStore.requestChildSync(childId, Date.now());
+      return respond(res, 200, { ok: true, child: updated });
     }
 
     // 15. POST /api/children: Add or update child profile
